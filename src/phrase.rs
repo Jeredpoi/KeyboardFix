@@ -75,7 +75,7 @@ impl<'a> Rest<'a> {
     fn norm(&mut self, x: &[f32]) -> Vec<f32> {
         let (scale, bias) = (self.floats(DIM), self.floats(DIM));
         let mut out = x.to_vec();
-        for row in out.chunks_exact_mut(DIM) {
+        for row in out.as_chunks_mut::<DIM>().0 {
             let mean = row.iter().sum::<f32>() / DIM as f32;
             let var = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / DIM as f32;
             let k = 1.0 / (var + 1e-5).sqrt();
@@ -180,7 +180,7 @@ pub fn look(net: &[u8], words: &[&str], marks: &[Option<u8>], done: bool) -> Vec
     let n = words.len() + 1;
     // последняя строка - отметка о конце, слова у неё нет
     let mut x = vec![0.0f32; n * EMB];
-    for (row, w) in x.chunks_exact_mut(EMB).zip(words) {
+    for (row, w) in x.as_chunks_mut::<EMB>().0.iter_mut().zip(words) {
         let [a, b, c, t] = ids(w);
         for (table, i, k) in [(word, a, words_by), (word, b, words_by), (word, c, words_by), (tail, t, tails_by)] {
             row.iter_mut().zip(&table[i * EMB..]).for_each(|(x, v)| *x += f32::from(*v as i8) * k);
@@ -188,7 +188,7 @@ pub fn look(net: &[u8], words: &[&str], marks: &[Option<u8>], done: bool) -> Vec
     }
     let mut x = net.matrix(&x, EMB, DIM);
     let (mark, pos) = (net.floats(10 * DIM), net.floats(LEN * DIM));
-    for (i, row) in x.chunks_exact_mut(DIM).enumerate() {
+    for (i, row) in x.as_chunks_mut::<DIM>().0.iter_mut().enumerate() {
         let m = marks.get(i).map_or(8 + usize::from(done), |m| m.map_or(0, |m| usize::from(m) + 1));
         row.iter_mut().zip(&mark[m * DIM..]).zip(&pos[i * DIM..]).for_each(|((x, m), p)| *x += f(m) + f(p));
     }
