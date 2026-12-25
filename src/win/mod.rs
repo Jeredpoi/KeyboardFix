@@ -1,0 +1,581 @@
+//! Хуки, ввод и цикл сообщений.
+//!
+//! Всё живёт в одном потоке. Обработчик хука только считает (микросекунды) и
+//! при необходимости подменяет пробел/Enter пачкой SendInput: пачка встаёт в
+//! очередь ввода целиком, поэтому быстрый набор не перемешивается с правкой.
+
+mod tray;
+
+use keyboardfix::config::Config;
+use keyboardfix::engine::{Ctx, Edit, Engine};
+use keyboardfix::layout;
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Метка наших событий, чтобы хук их пропускал.
+const MAGIC: usize = 0x4B46_4958;
+const WM_QUERY_CONTEXT: u32 = WM_APP + 2;
+const WM_SYNC_MOUSE: u32 = WM_APP + 3;
+const TIMER_REHOOK: usize = 1;
+const EM_GETSEL: u32 = 0xB0;
+const EM_LINEINDEX: u32 = 0xBB;
+const EM_GETLINE: u32 = 0xC4;
+const EM_LINEFROMCHAR: u32 = 0xC9;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Активное окно и что о нём известно.
+#[derive(Default)]
+struct Target {
+    hwnd: isize,
+    exe: String,
+    excluded: bool,
+    messenger: bool,
+}
+
+pub struct App {
+    pub cfg: Config,
+    path: PathBuf,
+    hwnd: HWND,
+    engine: Engine,
+    target: Target,
+    down: [bool; 256],
+    kbd_hook: HHOOK,
+    mouse_hook: HHOOK,
+    shift_tap: u32,
+    shift_clean: bool,
+    /// Принимать чужой программный ввод (для автотестов).
+    accept_injected: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Доступ к состоянию; при повторном входе - `None`, а не паника.
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn pressed(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+/// Окно с фокусом внутри активного окна.
+fn focused(fg: HWND) -> (HWND, u32) {
+    unsafe {
+        let tid = GetWindowThreadProcessId(fg, null_mut());
+        let mut gui: GUITHREADINFO = zeroed();
+        gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+            return (gui.hwndFocus, GetWindowThreadProcessId(gui.hwndFocus, null_mut()));
+        }
+        (fg, tid)
+    }
+}
+
+/// Русская (`true`) или английская раскладка; остальные не поддерживаются.
+fn layout_lang(hkl: HKL) -> Option<bool> {
+    match hkl as usize & 0x3FF {
+        0x09 => Some(false),
+        0x19 => Some(true),
+        _ => None,
+    }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).to_lowercase()
+}
+
+fn exe_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().unwrap_or("").to_lowercase()
+    }
+}
+
+/// Полноэкранная игра: там пробел - это прыжок, а не конец слова.
+fn is_fullscreen_game(hwnd: HWND) -> bool {
+    unsafe {
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        let class = class_name(hwnd);
+        if class.starts_with("chrome_") || class.starts_with("mozilla") {
+            return false;
+        }
+        let mut r: RECT = zeroed();
+        let mut m: MONITORINFO = zeroed();
+        m.cbSize = size_of::<MONITORINFO>() as u32;
+        GetWindowRect(hwnd, &mut r);
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m) == 0 {
+            return false;
+        }
+        let mon = m.rcMonitor;
+        r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
+    }
+}
+
+fn is_password(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    class_name(hwnd).contains("edit") && style & ES_PASSWORD as u32 != 0
+}
+
+fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: MAGIC } },
+    }
+}
+
+/// Стереть, напечатать и дослать клавишу, которую мы придержали.
+fn send(edit: &Edit, tail: Option<(u16, u16)>) -> bool {
+    let mut batch = Vec::with_capacity((edit.back + edit.text.len() + 1) * 2);
+    for _ in 0..edit.back {
+        batch.push(key_input(VK_BACK, 0x0E, 0));
+        batch.push(key_input(VK_BACK, 0x0E, KEYEVENTF_KEYUP));
+    }
+    for unit in edit.text.encode_utf16() {
+        batch.push(key_input(0, unit, KEYEVENTF_UNICODE));
+        batch.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    if let Some((vk, scan)) = tail {
+        batch.push(key_input(vk, scan, 0));
+        batch.push(key_input(vk, scan, KEYEVENTF_KEYUP));
+    }
+    let n = unsafe { SendInput(batch.len() as u32, batch.as_ptr(), size_of::<INPUT>() as i32) };
+    n > 0 || batch.is_empty()
+}
+
+fn switch_layout(ru: bool) {
+    unsafe {
+        let mut list = [null_mut(); 16];
+        let n = GetKeyboardLayoutList(list.len() as i32, list.as_mut_ptr());
+        let found = list[..n.max(0) as usize].iter().find(|&&h| layout_lang(h) == Some(ru));
+        if let Some(&hkl) = found {
+            let (focus, _) = focused(GetForegroundWindow());
+            PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, hkl as LPARAM);
+        }
+    }
+}
+
+enum Action {
+    Pass,
+    /// Придержать клавишу и выполнить правку.
+    Replace(Edit, Option<(u16, u16)>),
+}
+
+impl App {
+    fn click_ctx(&self) -> Ctx {
+        if self.target.messenger || self.cfg.cap_after_click { Ctx::Start } else { Ctx::Unknown }
+    }
+
+    fn refresh_target(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg as isize == self.target.hwnd {
+            return;
+        }
+        let exe = exe_name(fg);
+        self.target = Target {
+            hwnd: fg as isize,
+            excluded: self.cfg.exclude.contains(&exe),
+            messenger: self.cfg.messengers.contains(&exe),
+            exe,
+        };
+        self.engine.reset(self.click_ctx());
+    }
+
+    pub fn target_exe(&self) -> &str {
+        &self.target.exe
+    }
+
+    pub fn save(&mut self) {
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&self.path, self.cfg.render());
+        // список исключений мог измениться
+        self.target = Target::default();
+        self.engine.reset(Ctx::Unknown);
+    }
+
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn hook_keyboard(&mut self) {
+        unsafe {
+            if !self.kbd_hook.is_null() {
+                UnhookWindowsHookEx(self.kbd_hook);
+            }
+            self.kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(null()), 0);
+        }
+    }
+
+    /// Мышь слушаем, только пока в буфере есть текст: в играх и при обычной
+    /// работе мышью хука нет вообще.
+    fn sync_mouse_hook(&mut self) {
+        unsafe {
+            let need = !self.engine.is_idle();
+            if need && self.mouse_hook.is_null() {
+                self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), GetModuleHandleW(null()), 0);
+            } else if !need && !self.mouse_hook.is_null() {
+                UnhookWindowsHookEx(self.mouse_hook);
+                self.mouse_hook = null_mut();
+            }
+        }
+    }
+
+    fn key_up(&mut self, k: &KBDLLHOOKSTRUCT) -> Action {
+        self.down[(k.vkCode & 0xFF) as usize] = false;
+        let shift = matches!(k.vkCode as u16, VK_LSHIFT | VK_RSHIFT | VK_SHIFT);
+        if !shift || !self.cfg.double_shift || !std::mem::take(&mut self.shift_clean) {
+            return Action::Pass;
+        }
+        if k.time.wrapping_sub(std::mem::replace(&mut self.shift_tap, k.time)) < 350 {
+            self.shift_tap = 0;
+            if self.cfg.enabled
+                && let Some(edit) = self.engine.convert()
+            {
+                return Action::Replace(edit, None);
+            }
+        }
+        Action::Pass
+    }
+
+    fn key_down(&mut self, k: &KBDLLHOOKSTRUCT) -> Action {
+        let vk = k.vkCode as u16;
+        let held = std::mem::replace(&mut self.down[(vk & 0xFF) as usize], true);
+        let is_shift = matches!(vk, VK_LSHIFT | VK_RSHIFT | VK_SHIFT);
+        if is_shift {
+            self.shift_clean |= !held;
+        } else {
+            self.shift_clean = false;
+            self.shift_tap = 0;
+        }
+        if !self.cfg.enabled {
+            return Action::Pass;
+        }
+        // Модификаторы сами по себе курсор не двигают.
+        if is_shift
+            || matches!(
+                vk,
+                VK_LCONTROL
+                    | VK_RCONTROL
+                    | VK_CONTROL
+                    | VK_LMENU
+                    | VK_RMENU
+                    | VK_MENU
+                    | VK_LWIN
+                    | VK_RWIN
+                    | VK_CAPITAL
+                    | VK_NUMLOCK
+            )
+        {
+            return Action::Pass;
+        }
+        self.refresh_target();
+        if pressed(VK_CONTROL) || pressed(VK_MENU) || pressed(VK_LWIN) || pressed(VK_RWIN) {
+            self.engine.reset(Ctx::Unknown);
+            return Action::Pass;
+        }
+        // Чужой программный ввод (макросы, менеджеры паролей) не разбираем.
+        if k.flags & LLKHF_INJECTED != 0 && !self.accept_injected {
+            self.engine.reset(Ctx::Unknown);
+            return Action::Pass;
+        }
+        let shift = pressed(VK_SHIFT);
+        let scan = k.scanCode as u16;
+        // В исключённых программах работает только ручное исправление.
+        let auto = !self.target.excluded;
+
+        match vk {
+            VK_PAUSE => {
+                return match self.engine.convert() {
+                    Some(edit) => Action::Replace(edit, None),
+                    None => Action::Pass,
+                };
+            }
+            VK_BACK => self.engine.backspace(),
+            VK_SPACE | VK_RETURN => {
+                let off = Config {
+                    layout: false,
+                    capitals: false,
+                    commas: false,
+                    double_space: false,
+                    enter_end: false,
+                    ..Config::default()
+                };
+                let cfg = if auto { &self.cfg } else { &off };
+                let edit = if vk == VK_SPACE {
+                    self.engine.space(k.time, held, cfg)
+                } else {
+                    self.engine.enter(shift, self.target.messenger, cfg)
+                };
+                if let Some(edit) = edit {
+                    let fg = self.target.hwnd as HWND;
+                    if is_fullscreen_game(fg) || is_password(focused(fg).0) {
+                        self.engine.reset(Ctx::Unknown);
+                        return Action::Pass;
+                    }
+                    return Action::Replace(edit, Some((vk, scan)));
+                }
+            }
+            // в игре буфер не заводим - значит, нет и хука мыши
+            _ if self.engine.is_idle() && is_fullscreen_game(self.target.hwnd as HWND) => {}
+            _ => {
+                let (_, tid) = focused(self.target.hwnd as HWND);
+                let lang = layout_lang(unsafe { GetKeyboardLayout(tid) });
+                let extended = k.flags & LLKHF_EXTENDED != 0;
+                let caps = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
+                let c = match (vk, lang) {
+                    (VK_NUMPAD0..=VK_NUMPAD9, _) => char::from_digit(u32::from(vk - VK_NUMPAD0), 10),
+                    (_, Some(ru)) if !extended => layout::from_scan(k.scanCode, shift, caps, ru),
+                    _ => None,
+                };
+                match c {
+                    Some(c) => {
+                        self.engine.char(c, lang == Some(true), held);
+                        if auto && self.engine.wants_context() {
+                            unsafe { PostMessageW(self.hwnd, WM_QUERY_CONTEXT, self.engine.generation as WPARAM, 0) };
+                        }
+                    }
+                    // стрелки, Tab, Esc, Delete, F-клавиши
+                    None => self.engine.reset(Ctx::Unknown),
+                }
+            }
+        }
+        Action::Pass
+    }
+}
+
+unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 {
+            let k = &*(lp as *const KBDLLHOOKSTRUCT);
+            if k.dwExtraInfo != MAGIC {
+                let action = with(|app| {
+                    let action = match wp as u32 {
+                        WM_KEYDOWN | WM_SYSKEYDOWN => app.key_down(k),
+                        _ => app.key_up(k),
+                    };
+                    app.sync_mouse_hook();
+                    action
+                });
+                // SendInput снова вызовет этот хук, поэтому состояние уже отпущено
+                if let Some(Action::Replace(edit, tail)) = action {
+                    let sent = send(&edit, tail);
+                    if let Some(ru) = edit.to_ru.filter(|_| sent) {
+                        switch_layout(ru);
+                    }
+                    let key_down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    if !sent {
+                        with(|app| app.engine.reset(Ctx::Unknown));
+                    }
+                    if sent && key_down {
+                        return 1;
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wp, lp)
+    }
+}
+
+unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        with(|app| {
+            let ctx = app.click_ctx();
+            app.engine.reset(ctx);
+            // снимаем хук не изнутри него самого, а чуть позже
+            unsafe { PostMessageW(app.hwnd, WM_SYNC_MOUSE, 0, 0) };
+        });
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wp, lp) }
+}
+
+/// Спрашивает у стандартного поля ввода, что стоит перед курсором.
+fn query_context(generation: u32) {
+    unsafe {
+        let (edit, _) = focused(GetForegroundWindow());
+        let class = class_name(edit);
+        if !class.contains("edit") {
+            return;
+        }
+        let ask = |msg, wp: WPARAM, lp: LPARAM| {
+            let mut out = 0usize;
+            let ok = SendMessageTimeoutW(edit, msg, wp, lp, SMTO_ABORTIFHUNG, 30, &mut out);
+            (ok != 0).then_some(out)
+        };
+        let mut sel = [0u32; 2];
+        let mut read = || {
+            ask(EM_GETSEL, &raw mut sel[0] as WPARAM, &raw mut sel[1] as LPARAM)?;
+            let pos = sel[1] as usize;
+            let line = ask(EM_LINEFROMCHAR, pos, 0)?;
+            let start = ask(EM_LINEINDEX, line, 0)?;
+            let len = pos.checked_sub(start)?;
+            let mut buf = vec![0u16; (len + 1).max(2)];
+            if buf.len() > 4096 {
+                return None;
+            }
+            buf[0] = buf.len() as u16;
+            let got = ask(EM_GETLINE, line, buf.as_mut_ptr() as LPARAM)?;
+            let mut line = &buf[..len.min(got).min(buf.len())];
+            // Wine отдаёт строку обрезанной; у простого Edit можно взять весь текст.
+            if line.contains(&0) {
+                if class != "edit" || pos > 8192 {
+                    return None;
+                }
+                buf = vec![0u16; pos + 1];
+                ask(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as LPARAM)?;
+                line = buf.get(start..pos)?;
+            }
+            Some((String::from_utf16_lossy(line), start == 0))
+        };
+        if let Some((text, at_start)) = read() {
+            with(|app| app.engine.set_context(generation, &text, at_start));
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_QUERY_CONTEXT => query_context(wp as u32),
+        WM_SYNC_MOUSE => {
+            with(App::sync_mouse_hook);
+        }
+        // Windows молча снимает хук, если система подвисала; после сна - тоже.
+        WM_TIMER | WM_POWERBROADCAST => {
+            with(|app| {
+                app.hook_keyboard();
+                app.sync_mouse_hook();
+            });
+            return 1;
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => {
+            if tray::handle(hwnd, msg, wp, lp) {
+                return 0;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+    }
+    0
+}
+
+pub fn run() {
+    let mut accept_injected = false;
+    let mut path = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--accept-injected") => accept_injected = true,
+            Some("--config") => path = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    let path = path.unwrap_or_else(|| {
+        let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("KeyboardFix").join("config.ini")
+    });
+
+    unsafe {
+        let mutex = CreateMutexW(null(), 1, wide("Local\\KeyboardFix.Single").as_ptr());
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        // Хук обязан отвечать мгновенно даже под нагрузкой; работы у потока почти нет.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+        let first_run = !path.exists();
+        let cfg = std::fs::read(&path).map(|b| Config::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        let instance = GetModuleHandleW(null());
+        let class = wide("KeyboardFixWindow");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: instance, lpszClassName: class.as_ptr(), ..zeroed() };
+        RegisterClassW(&wc);
+        // Обычное скрытое окно, а не HWND_MESSAGE: иначе не придут TaskbarCreated и WM_POWERBROADCAST.
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("KeyboardFix").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut app = App {
+            cfg,
+            path,
+            hwnd,
+            engine: Engine::default(),
+            target: Target::default(),
+            down: [false; 256],
+            kbd_hook: null_mut(),
+            mouse_hook: null_mut(),
+            shift_tap: 0,
+            shift_clean: false,
+            accept_injected,
+        };
+        app.hook_keyboard();
+        if app.kbd_hook.is_null() {
+            MessageBoxW(
+                null_mut(),
+                wide("Не удалось подключиться к клавиатуре.").as_ptr(),
+                wide("KeyboardFix").as_ptr(),
+                MB_ICONERROR,
+            );
+            return;
+        }
+        if first_run {
+            app.save();
+        }
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        tray::add(hwnd, first_run);
+        SetTimer(hwnd, TIMER_REHOOK, 5 * 60 * 1000, None);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+        tray::remove(hwnd);
+        with(|app| {
+            UnhookWindowsHookEx(app.kbd_hook);
+            if !app.mouse_hook.is_null() {
+                UnhookWindowsHookEx(app.mouse_hook);
+            }
+        });
+    }
+}

@@ -1,0 +1,23 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked --example e2e --bin keyboardfix
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Проверка в настоящем поле ввода
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          ./target/release/examples/e2e.exe ./target/release/keyboardfix.exe
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyboardFix
+          path: target/release/keyboardfix.exe

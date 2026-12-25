@@ -1,0 +1,172 @@
+//! Определение языка слова: хеш-словарь + триграммы.
+//!
+//! Данные лежат в секции .rdata: ОС подгружает только тронутые страницы,
+//! в куче не хранится ничего.
+
+use crate::layout::swap;
+
+struct Lang {
+    dict: &'static [u8],
+    tri: &'static [u8],
+    size: usize,
+}
+
+static EN: Lang = Lang { dict: include_bytes!("../data/en.dict"), tri: include_bytes!("../data/en.tri"), size: 27 };
+static RU: Lang = Lang { dict: include_bytes!("../data/ru.dict"), tri: include_bytes!("../data/ru.tri"), size: 33 };
+
+fn lang(ru: bool) -> &'static Lang {
+    if ru { &RU } else { &EN }
+}
+
+fn norm(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'ё' => 'е',
+        c => c,
+    }
+}
+
+/// FNV-1a; обязан совпадать с tools/gen_data.py.
+pub fn hash(word: &[char]) -> u32 {
+    word.iter().fold(0x811C_9DC5, |h, &c| {
+        let cp = norm(c) as u32;
+        [cp & 255, (cp >> 8) & 255].iter().fold(h, |h: u32, b| (h ^ b).wrapping_mul(0x0100_0193))
+    })
+}
+
+pub fn is_letter(c: char, ru: bool) -> bool {
+    if ru { matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё') } else { c.is_ascii_alphabetic() }
+}
+
+/// Частотность слова: 0 - неизвестно, 15 - самые частые.
+pub fn freq(word: &[char], ru: bool) -> u32 {
+    if let [c] = word {
+        let known = if ru { "аивкосуя" } else { "ai" };
+        return if known.contains(norm(*c)) { 13 } else { 0 };
+    }
+    if word.contains(&'-') {
+        return word.split(|&c| c == '-').map(|p| if p.is_empty() { 0 } else { freq(p, ru) }).min().unwrap_or(0);
+    }
+    if !word.iter().all(|&c| is_letter(c, ru)) {
+        return 0;
+    }
+    let key = hash(word) >> 4;
+    let dict = lang(ru).dict;
+    let at = |i: usize| u32::from_le_bytes([dict[i * 4], dict[i * 4 + 1], dict[i * 4 + 2], dict[i * 4 + 3]]);
+    let (mut lo, mut hi) = (0, dict.len() / 4);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let v = at(mid);
+        match (v >> 4).cmp(&key) {
+            std::cmp::Ordering::Equal => return v & 15,
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    0
+}
+
+/// Средняя "странность" слова: чем меньше, тем больше похоже на язык.
+fn oddity(word: &[char], ru: bool) -> u32 {
+    let l = lang(ru);
+    let idx = |c: char| {
+        let c = norm(c) as usize;
+        if ru { c.wrapping_sub('а' as usize) + 1 } else { c.wrapping_sub('a' as usize) + 1 }
+    };
+    let (mut a, mut b, mut sum) = (0, idx(word[0]), 0u32);
+    for i in 1..=word.len() {
+        let c = word.get(i).map_or(0, |&c| idx(c));
+        sum += u32::from(l.tri.get((a * l.size + b) * l.size + c).copied().unwrap_or(255));
+        (a, b) = (b, c);
+    }
+    sum / word.len() as u32
+}
+
+/// Слово без знаков по краям.
+pub fn core(word: &[char], ru: bool) -> &[char] {
+    let Some(s) = word.iter().position(|&c| is_letter(c, ru)) else { return &[] };
+    let e = word.iter().rposition(|&c| is_letter(c, ru)).unwrap_or(s);
+    &word[s..=e]
+}
+
+/// Частые русские сокращения, совпадающие с английскими словами.
+const KEEP_RU: [&str; 2] = ["вк", "руб"];
+
+/// Знаки там, где в английском тексте их не бывает: "to`" - это "ещё".
+fn odd_shape(raw: &[char]) -> bool {
+    raw.iter().any(|c| "`[]~{}".contains(*c)) || raw.len() > 2 && ";,.:<>".contains(raw[0])
+}
+
+/// Набрано ли слово не в той раскладке. `confirmed` - предыдущее слово
+/// в этой же раскладке было осмысленным, значит она, скорее всего, верная.
+pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
+    if raw.iter().any(|c| c.is_numeric()) {
+        return false;
+    }
+    let conv: Vec<char> = raw.iter().map(|&c| swap(c, ru)).collect();
+    let (orig, conv) = (core(raw, ru), core(&conv, !ru));
+    if conv.len() < 2 || !conv.iter().all(|&c| is_letter(c, !ru) || c == '-') {
+        return false;
+    }
+    // camelCase, iPhone и подобное не трогаем
+    let upper = orig.iter().filter(|c| c.is_uppercase()).count();
+    let camel = upper > 0 && orig.iter().skip(1).any(|c| c.is_uppercase()) && orig.iter().any(|c| c.is_lowercase());
+    if camel {
+        return false;
+    }
+    let (fo, fc) = (freq(orig, ru), freq(conv, !ru));
+    if fc > 0 {
+        // короткие слова легко совпадают с аббревиатурами - требуем частотности
+        if conv.len() <= 3 && fc < 8 {
+            return false;
+        }
+        if ru && KEEP_RU.contains(&orig.iter().collect::<String>().to_lowercase().as_str()) {
+            return false;
+        }
+        if odd_shape(raw) && !ru {
+            return true;
+        }
+        // "шею" -> "it.": русское слово против английского со знаком
+        if ru && fo > 0 && conv.len() < raw.len() {
+            return false;
+        }
+        return fo == 0 || fc >= fo + if confirmed { 8 } else { 3 };
+    }
+    let plain = |w: &[char], ru| w.iter().all(|&c| is_letter(c, ru));
+    fo == 0
+        && !confirmed
+        && conv.len() >= 5
+        && upper < 2
+        && plain(orig, ru)
+        && plain(conv, !ru)
+        && oddity(conv, !ru) + 24 < oddity(orig, ru)
+        && oddity(conv, !ru) < 40
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrong(w: &str, ru: bool) -> bool {
+        wrong_layout(&w.chars().collect::<Vec<_>>(), ru, false)
+    }
+
+    #[test]
+    fn detects() {
+        for w in ["ghbdtn", "yt", "rfr", "to`", "dct", ";len", "[jhjij", "k.,jq", "xnj-nj", "ghbdtn?"] {
+            assert!(wrong(w, false), "{w}");
+        }
+        for w in ["руддщ", "еру", "цщкв", "црфе", "зкщпкфь"] {
+            assert!(wrong(w, true), "{w}");
+        }
+    }
+
+    #[test]
+    fn keeps() {
+        for w in ["hello", "the", "vk.com", "[ok]", "npm", "myVar", "rust", "github", "a1b2", "C:\\dir", "wasd"] {
+            assert!(!wrong(w, false), "{w}");
+        }
+        for w in ["привет", "вк", "шею", "что-то", "ещё", "руб", "спб", "ахах"] {
+            assert!(!wrong(w, true), "{w}");
+        }
+    }
+}
