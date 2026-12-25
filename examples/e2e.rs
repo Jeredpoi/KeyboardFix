@@ -113,7 +113,7 @@ fn main() {
         let cases = [
             ("", "ghbdtn ", 20, "Привет "),
             ("", "ghbdtn vbh ", 0, "Привет, мир "),
-            ("", "hello world  ", 20, "Hello world. "),
+            ("", "hello world  ", 20, "Hello, world. "),
             ("Some text ", "ghbdtn ", 20, "Some text привет "),
             ("Done. ", "hello ", 20, "Done. Hello "),
             ("", "hello\nworld ", 20, "Hello\r\nWorld "),
@@ -123,7 +123,7 @@ fn main() {
             ("", "z gjitk ljvjq", 10, "Я пошел домой"),
             ("Some text ", "ghbdtn", 30, "Some text привет"),
             // после Enter щёлкнули в конец первой строки (\u{1}) - это уже не начало фразы
-            ("", "one two\n\u{1} three ", 20, "One two three \r\n"),
+            ("", "i was\n\u{1} there ", 20, "I was there \r\n"),
             ("", "ofc it's 5 pm  ", 20, "Ofc it's 5 pm. "),
             ("", "visit github.com now", 5, "Visit github.com now"),
             // Pause отменяет
