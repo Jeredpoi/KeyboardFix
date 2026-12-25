@@ -513,7 +513,8 @@ impl Progress {
             return false;
         }
         // небрежный набор не побеждает аккуратный, дальше решает скорость
-        let score = |(cpm, acc): (u32, u32)| (acc >= 90, cpm, acc);
+        // звёзды важнее: рекорд не должен их отнимать
+        let score = |r: (u32, u32)| (rating(r), r.1 >= 90, r.0, r.1);
         let new = (s.cpm, s.accuracy.min(100));
         if self.best.get(id).is_some_and(|&old| score(new) <= score(old)) {
             return false;
@@ -523,12 +524,16 @@ impl Progress {
     }
     /// 0-3 звезды.
     pub fn stars(&self, id: &str) -> u8 {
-        match self.best.get(id) {
-            None => 0,
-            Some((180.., 97..)) => 3,
-            Some((100.., 94..)) => 2,
-            Some(_) => 1,
-        }
+        self.best.get(id).map_or(0, |&r| rating(r))
+    }
+}
+
+/// Звёзды за результат (знаков в минуту, точность).
+fn rating(r: (u32, u32)) -> u8 {
+    match r {
+        (180.., 97..) => 3,
+        (100.., 94..) => 2,
+        _ => 1,
     }
 }
 
@@ -721,8 +726,11 @@ mod tests {
         assert!(p.record("ru-01", st(50, 91)));
         assert!(!p.record("ru-01", st(49, 100)));
         assert!(p.record("ru-01", st(51, 90)));
+        assert!(p.record("ru-02", st(180, 98)));
+        assert!(!p.record("ru-02", st(250, 91)));
+        assert_eq!(p.stars("ru-02"), 3);
         assert!(!p.record("a=b\n", st(51, 90)));
-        assert_eq!(p.render(), "ru-01=51,90\n");
+        assert_eq!(p.render(), "ru-01=51,90\nru-02=180,98\n");
     }
 
     #[test]
