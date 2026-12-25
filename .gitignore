@@ -1,2 +1,4 @@
 /target
 /dist
+tools/kbfix-train/
+tools/kbfix-*.bin

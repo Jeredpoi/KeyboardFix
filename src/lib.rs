@@ -8,6 +8,7 @@ pub mod lang;
 pub mod layout;
 pub mod learn;
 pub mod marks;
+pub mod phrase;
 pub mod punct;
 pub mod trainer;
 pub mod update;
