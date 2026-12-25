@@ -10,6 +10,8 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{HSTRING, Result, w};
 use windows_numerics::Vector2;
 
+use super::theme::mix;
+
 pub use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F as Color;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -190,6 +192,23 @@ impl Gfx {
         }
     }
 
+    /// Заливка сверху вниз.
+    pub fn shade(&self, r: Rect, radius: f32, top: Color, bottom: Color) {
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom }];
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: r.x, Y: r.y },
+            endPoint: Vector2 { X: r.x, Y: r.bottom() },
+        };
+        let brush = || unsafe {
+            let stops = self.rt().CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            self.rt().CreateLinearGradientBrush(&ends, None, &stops)
+        };
+        match brush() {
+            Ok(b) => unsafe { self.rt().FillRoundedRectangle(&r.rounded(radius), &b) },
+            Err(_) => self.fill(r, radius, top),
+        }
+    }
+
     pub fn stroke(&self, r: Rect, radius: f32, c: Color, width: f32) {
         // линия целиком внутри прямоугольника
         let r = r.grow(-width / 2.0);
@@ -350,9 +369,14 @@ impl Gfx {
         let inset = lip * 0.5;
         let radius = (r.h * 0.15).clamp(4.0, 10.0);
         let sink = press.clamp(0.0, 1.0) * lip * 0.7;
-        self.fill(rect(r.x, r.y + sink * 0.6, r.w, r.h - sink * 0.6), radius, side);
+        let black = Color { r: 0.0, g: 0.0, b: 0.0, a: side.a };
+        // тень тем короче, чем глубже нажата клавиша
+        let shadow = Color { a: 0.13 * side.a, ..black };
+        self.fill(rect(r.x + 0.5, r.y + 2.0, r.w - 1.0, r.h - sink * 0.4), radius, shadow);
+        let low = mix(side, black, 0.12);
+        self.shade(rect(r.x, r.y + sink * 0.6, r.w, r.h - sink * 0.6), radius, side, low);
         let top = rect(r.x + inset, r.y + inset * 0.4 + sink, r.w - inset * 2.0, r.h - lip - inset * 0.4);
-        self.fill(top, radius - 1.0, face);
+        self.shade(top, radius - 1.0, face, mix(face, side, 0.13));
         top
     }
 }

@@ -428,7 +428,7 @@ fn random_typing_never_desyncs() {
                 }
                 33..=34 => {
                     log += "{Pause}";
-                    let ed = f.e.convert(f.now);
+                    let ed = f.e.convert(f.now, &f.cfg);
                     f.apply(ed);
                 }
                 35 => f.switch(!f.ru),
@@ -481,7 +481,7 @@ fn pause_twice_is_identity() {
         f.e.undo = None;
         let (text, ru) = (f.text.clone(), f.ru);
         for _ in 0..2 {
-            let ed = f.e.convert(f.now);
+            let ed = f.e.convert(f.now, &f.cfg);
             f.apply(ed);
         }
         assert_eq!((f.text, f.ru), (text, ru));

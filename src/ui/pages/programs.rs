@@ -2,7 +2,7 @@
 
 use crate::ui::app::{Action, App, Effect, Field};
 use crate::ui::draw::{Rect, rect, style};
-use crate::ui::theme::{alpha, mix};
+use crate::ui::theme::mix;
 
 const CHIP: f32 = 33.0;
 
@@ -89,29 +89,52 @@ impl App {
         self.field(field, input, 14.0);
         self.button("Добавить", rect(col.right() - 108.0, y, 108.0, 38.0), Action::Add(field), false);
 
-        let names: Vec<String> = self.programs_of(field).iter().map(|n| short(n).to_string()).collect();
-        let (mut x, mut y) = (col.x, y + 54.0);
+        let names: Vec<(String, Action)> =
+            self.programs_of(field).iter().enumerate().map(|(i, n)| (short(n).to_string(), Action::Remove(field, i))).collect();
+        let inner = rect(col.x + 4.0, y + 66.0, col.w - 8.0, 0.0);
+        let h = self.chips_height(&names, inner.w);
+        self.card(rect(col.x - 12.0, y + 52.0, col.w + 24.0, h + 28.0));
         if names.is_empty() {
-            self.g.text("Список пуст: исправляю везде.", rect(x, y, col.w, CHIP), style(14.0, t.muted));
+            self.g.text("Список пуст: исправляю везде.", rect(inner.x, inner.y, inner.w, CHIP), style(14.0, t.muted));
         }
-        let s = style(13.5, t.ink);
-        for (i, name) in names.iter().enumerate() {
-            let text = self.g.measure(name, &s, 1e4).0.min(col.w - 60.0);
-            let w = text + 46.0;
-            if x + w > col.right() {
-                (x, y) = (col.x, y + CHIP + 7.0);
+        self.chips(&names, inner, 2 + field as u8);
+        inner.y + h + 14.0
+    }
+
+    /// Места слов с крестиком: отступ, строка, ширина.
+    fn chip_places(&self, names: &[(String, Action)], width: f32) -> Vec<(f32, usize, f32)> {
+        let s = style(13.5, self.theme.ink);
+        let (mut x, mut row) = (0.0, 0);
+        let place = |(name, _): &(String, Action)| {
+            let w = self.g.measure(name, &s, 1e4).0.min(width - 46.0) + 46.0;
+            if x + w > width {
+                (x, row) = (0.0, row + 1);
             }
-            let r = rect(x, y, w, CHIP);
-            let look = self.hit(Action::Remove(field, i), r, 6.0, 2 + field as u8);
-            self.g.fill(r, 6.0, mix(t.side, alpha(t.error, 0.2), look.hover * 0.5));
-            self.g.text(name, rect(x + 13.0, y, text, CHIP), s);
-            let (cx, cy) = (r.right() - 17.0, y + CHIP / 2.0);
+            let at = (x, row, w);
+            x += w + 8.0;
+            at
+        };
+        names.iter().map(place).collect()
+    }
+
+    pub fn chips_height(&self, names: &[(String, Action)], width: f32) -> f32 {
+        let rows = self.chip_places(names, width).last().map_or(0, |p| p.1);
+        rows as f32 * (CHIP + 7.0) + CHIP
+    }
+
+    /// Слова с крестиком: щелчок убирает.
+    pub fn chips(&mut self, names: &[(String, Action)], area: Rect, group: u8) {
+        let t = self.theme;
+        for ((name, action), (x, row, w)) in names.iter().zip(self.chip_places(names, area.w)) {
+            let r = rect(area.x + x, area.y + row as f32 * (CHIP + 7.0), w, CHIP);
+            let look = self.hit(*action, r, 6.0, group);
+            self.g.fill(r, 6.0, mix(mix(t.card, t.side, 0.75), t.error, look.hover * 0.1));
+            self.g.text(name, rect(r.x + 13.0, r.y, w - 46.0, CHIP), style(13.5, t.ink));
+            let (cx, cy) = (r.right() - 17.0, r.y + CHIP / 2.0);
             let c = mix(t.muted, t.error, look.hover);
             self.g.line((cx - 3.5, cy - 3.5), (cx + 3.5, cy + 3.5), c, 1.5);
             self.g.line((cx + 3.5, cy - 3.5), (cx - 3.5, cy + 3.5), c, 1.5);
-            x += w + 8.0;
         }
-        y + CHIP
     }
 
     pub fn submit(&mut self, field: Field) {

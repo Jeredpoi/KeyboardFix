@@ -11,6 +11,8 @@ pub struct Config {
     pub commas: bool,
     /// Ставить "?", когда после вопроса перестали печатать.
     pub ask: bool,
+    /// Запоминать исправления пользователя.
+    pub learn: bool,
     pub double_space: bool,
     pub enter_end: bool,
     pub cap_after_click: bool,
@@ -37,6 +39,7 @@ impl Default for Config {
             capitals: true,
             commas: true,
             ask: true,
+            learn: true,
             double_space: true,
             enter_end: true,
             cap_after_click: false,
@@ -48,7 +51,7 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn flags(&mut self) -> [(&'static str, &mut bool); 10] {
+    pub fn flags(&mut self) -> [(&'static str, &mut bool); 11] {
         [
             ("enabled", &mut self.enabled),
             ("layout", &mut self.layout),
@@ -56,6 +59,7 @@ impl Config {
             ("capitals", &mut self.capitals),
             ("commas", &mut self.commas),
             ("ask", &mut self.ask),
+            ("learn", &mut self.learn),
             ("double_space", &mut self.double_space),
             ("enter_end", &mut self.enter_end),
             ("cap_after_click", &mut self.cap_after_click),

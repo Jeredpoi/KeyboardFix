@@ -40,7 +40,7 @@ jobs:
         run: |
           $exe = "$PWD/target/release/keyboardfix.exe"
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          foreach ($page in 0, 1, 2) {
+          foreach ($page in 0, 1, 2, 3) {
             $p = Start-Process $exe "--ui $page --config $env:TEMP\shot.ini" -PassThru
             Start-Sleep 4
             $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds

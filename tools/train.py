@@ -3,17 +3,18 @@
 Данные готовит `cargo run --release --example train -- dump ru данные корпус...`,
 проверяет результат `... -- test ru корпус...`. Устройство сети - src/marks.rs.
 """
-import math, struct, sys, time
+import math, os, struct, sys, time
 import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
 
 lang, data, minutes = sys.argv[1], sys.argv[2], float(sys.argv[3])
-DIM, HIDDEN, TAILS = 32, 96, 1 << 13
+DIM, HIDDEN, MID, TAILS = 48, 160, 64, 1 << 13
+SLOTS, LEFT = 13, 8
 WORDS = 1 << (16 if lang == "ru" else 15)
 BLOCK = 64
 torch.manual_seed(1)
 rng = np.random.default_rng(1)
 
-gap = np.memmap(data + ".gap", np.dtype([("id", "<u2", (10, 2)), ("n", "u1", 3), ("f", "u1"), ("y", "u1"), ("_", "u1")]), "r")
+gap = np.memmap(data + ".gap", np.dtype([("id", "<u2", (SLOTS, 2)), ("n", "u1", 3), ("f", "<u2"), ("y", "u1")]), "r")
 end = np.memmap(data + ".end", np.dtype([("id", "<u2", (28, 2)), ("n", "u1"), ("y", "u1")]), "r")
 
 
@@ -28,8 +29,8 @@ class Net(nn.Module):
         self.w, self.t = nn.Embedding(WORDS, DIM), nn.Embedding(TAILS, DIM)
         for e in (self.w, self.t):
             nn.init.normal_(e.weight, std=0.1)
-        layers = lambda i, o: nn.Sequential(nn.Linear(i, HIDDEN), nn.ReLU(), nn.Linear(HIDDEN, HIDDEN // 2), nn.ReLU(), nn.Linear(HIDDEN // 2, o))
-        self.gap, self.end = layers(10 * DIM + 31, 4), layers(9 * DIM + 8, 3)
+        layers = lambda i, o: nn.Sequential(nn.Linear(i, HIDDEN), nn.ReLU(), nn.Linear(HIDDEN, MID), nn.ReLU(), nn.Linear(MID, o))
+        self.gap, self.end = layers(SLOTS * DIM + 25 + LEFT, 4), layers(9 * DIM + 8, 3)
 
     def vec(self, ids):
         w = self.w(ids[..., 0] % WORDS)
@@ -40,7 +41,7 @@ class Net(nn.Module):
     def on_gap(self, b):
         ids = torch.from_numpy(b["id"].astype(np.int64))
         n = F.one_hot(torch.from_numpy(b["n"].astype(np.int64)), 8).flatten(1).float()
-        f = torch.from_numpy((b["f"][:, None] >> np.arange(7) & 1).astype(np.float32))
+        f = torch.from_numpy((b["f"][:, None] >> np.arange(LEFT + 1) & 1).astype(np.float32))
         return self.gap(torch.cat([self.vec(ids).flatten(1), n, f], 1))
 
     def on_end(self, b):
@@ -54,7 +55,17 @@ class Net(nn.Module):
 
 net = Net()
 opt = torch.optim.Adam(net.parameters(), lr=3e-3)
-start, step, seen = time.time(), 0, [0.0, 0.0]
+spent, step, seen = 0.0, 0, [0.0, 0.0]
+# обучение можно прервать и продолжить той же командой
+save = data + ".ckpt"
+if os.path.exists(save):
+    old = torch.load(save, weights_only=False)
+    net.load_state_dict(old["net"])
+    opt.load_state_dict(old["opt"])
+    spent, step, seen = old["at"]
+    rng = np.random.default_rng(step)
+    print(f"продолжаю с шага {step}", flush=True)
+start, saved = time.time() - spent, time.time()
 while (done := (time.time() - start) / 60 / minutes) < 1:
     for g in opt.param_groups:
         g["lr"] = 3e-3 * min(1, step / 200) * (0.02 + 0.98 * (1 + math.cos(math.pi * done)) / 2)
@@ -66,6 +77,10 @@ while (done := (time.time() - start) / 60 / minutes) < 1:
     opt.step()
     step += 1
     seen = [0.998 * s + 0.002 * x.item() for s, x in zip(seen, (lg, le))]
+    if time.time() - saved > 60:
+        saved = time.time()
+        torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "at": (saved - start, step, seen)}, save + ".new")
+        os.replace(save + ".new", save)
     if step % 2000 == 0:
         k = 1 - 0.998**step
         print(f"{done:.0%} шаг {step} промежутки {seen[0] / k:.4f} концы {seen[1] / k:.4f}", flush=True)

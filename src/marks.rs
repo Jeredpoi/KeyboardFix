@@ -12,14 +12,18 @@ pub const PENDING: &str = "\u{1}";
 pub const LAST: &str = "\u{2}";
 
 /// Размер вектора слова.
-const DIM: usize = 32;
+const DIM: usize = 48;
 const TAIL_BITS: u32 = 13;
 /// Сколько слов слева видит сеть.
-const LEFT: usize = 6;
-const SLOTS: usize = LEFT + 4;
+const LEFT: usize = 8;
+/// И сколько справа.
+pub const RIGHT: usize = 3;
+const SLOTS: usize = LEFT + RIGHT + 2;
 /// Длины и расстояния, по 8 значений, и отдельные признаки.
 const EXTRA: usize = 3 * 8 + LEFT + 1;
-const HIDDEN: usize = 96;
+const HIDDEN: usize = 160;
+/// Последний слой: по нему же учится личная поправка (`learn.rs`).
+pub const MID: usize = 64;
 const END_SLOTS: usize = 8;
 pub const END_WORDS: usize = 24;
 
@@ -61,27 +65,35 @@ pub struct GapInput {
     /// Слов после запятой, слов в предложении, слов после союза - до 7.
     pub count: [u8; 3],
     /// Биты: после какого из слов слева стоит запятая; старший - союз в текущей части.
-    pub flags: u8,
+    pub flags: u16,
 }
 
-/// `left` - слова предложения до промежутка, `commas` - после каких уже стоит знак.
-pub fn gap_input(left: &[&str], commas: &[bool], r1: &str, r2: &str, ru: bool) -> GapInput {
+/// `left` - слова предложения до промежутка, `commas` - после каких уже стоит знак,
+/// `right` - слова после него.
+pub fn gap_input(left: &[&str], commas: &[bool], right: [&str; RIGHT], ru: bool) -> GapInput {
     let n = left.len();
     let mut ids = [id(""); SLOTS];
     let mut flags = 0;
     for i in 0..LEFT.min(n) {
         ids[i] = id(left[n - 1 - i]);
-        flags |= u8::from(commas[n - 1 - i]) << i;
+        flags |= u16::from(commas[n - 1 - i]) << i;
     }
     let part = commas.iter().rposition(|c| *c).map_or(0, |i| i + 1);
     let opener = left.iter().rposition(|w| OPENERS[ru as usize].contains(&format!(" {w} ")));
-    ids[LEFT] = id(r1);
-    ids[LEFT + 1] = id(r2);
-    ids[LEFT + 2] = id(left[0]);
-    ids[LEFT + 3] = opener.map_or(id(""), |i| id(left[i]));
-    flags |= u8::from(opener.is_some_and(|i| i >= part)) << LEFT;
+    for i in 0..RIGHT {
+        ids[LEFT + i] = id(right[i]);
+    }
+    ids[LEFT + RIGHT] = id(left[0]);
+    ids[LEFT + RIGHT + 1] = opener.map_or(id(""), |i| id(left[i]));
+    flags |= u16::from(opener.is_some_and(|i| i >= part)) << LEFT;
     let count = [n - part, n, opener.map_or(0, |i| n - i)].map(|x| x.min(7) as u8);
     GapInput { ids, count, flags }
+}
+
+/// Ответ сети до перевода в вероятности: личная поправка прибавляется к нему.
+pub struct Answer<const N: usize> {
+    pub mid: Vec<f32>,
+    pub score: [f32; N],
 }
 
 /// Веса: таблицы векторов по байту с общим масштабом, затем слои в f32.
@@ -113,28 +125,36 @@ impl Net {
     fn layer(&mut self, x: &[f32], out: usize) -> Vec<f32> {
         let (m, rest) = self.rest.split_at((x.len() + 1) * out * 4);
         self.rest = rest;
-        let num = |b: &[u8; 4]| f32::from_le_bytes(*b);
         let (m, bias) = m.as_chunks::<4>().0.split_at(x.len() * out);
-        m.chunks_exact(x.len())
-            .zip(bias)
-            .map(|(row, b)| row.iter().zip(x).map(|(w, x)| num(w) * x).sum::<f32>() + num(b))
-            .collect()
+        m.chunks_exact(x.len()).zip(bias).map(|(row, b)| dot(row, x) + f32::from_le_bytes(*b)).collect()
     }
-    fn run<const N: usize>(&mut self, x: &[f32]) -> [f32; N] {
+    fn run<const N: usize>(&mut self, x: &[f32]) -> Answer<N> {
         let relu = |v: Vec<f32>| v.into_iter().map(|x| x.max(0.0)).collect::<Vec<_>>();
         let h = relu(self.layer(x, HIDDEN));
-        let h = relu(self.layer(&h, HIDDEN / 2));
-        softmax(self.layer(&h, N).try_into().unwrap())
+        let mid = relu(self.layer(&h, MID));
+        let score = self.layer(&mid, N).try_into().unwrap();
+        Answer { mid, score }
     }
+}
+
+/// Скалярное произведение по 8 чисел сразу: так его ускоряет компилятор.
+fn dot(row: &[[u8; 4]], x: &[f32]) -> f32 {
+    let mut sum = [0.0f32; 8];
+    for (a, b) in row.chunks(8).zip(x.chunks(8)) {
+        for (s, (a, b)) in sum.iter_mut().zip(a.iter().zip(b)) {
+            *s += f32::from_le_bytes(*a) * b;
+        }
+    }
+    sum.iter().sum()
 }
 
 fn one_hot(x: &mut Vec<f32>, n: u8) {
     x.extend((0..8).map(|i| f32::from(u8::from(i == n))));
 }
 
-/// Вероятности: ничего, запятая, тире, конец предложения.
-pub fn gap(left: &[&str], commas: &[bool], r1: &str, r2: &str, ru: bool) -> [f32; GAP] {
-    let input = gap_input(left, commas, r1, r2, ru);
+/// Промежуток: ничего, запятая, тире, конец предложения.
+pub fn gap(left: &[&str], commas: &[bool], right: [&str; RIGHT], ru: bool) -> Answer<GAP> {
+    let input = gap_input(left, commas, right, ru);
     let mut net = Net::new(ru);
     let mut x = Vec::with_capacity(SLOTS * DIM + EXTRA);
     input.ids.iter().for_each(|&i| x.extend(net.vector(i)));
@@ -143,11 +163,11 @@ pub fn gap(left: &[&str], commas: &[bool], r1: &str, r2: &str, ru: bool) -> [f32
     net.run(&x)
 }
 
-/// Вероятности: точка, вопрос, восклицание.
-pub fn end(words: &[&str], ru: bool) -> [f32; END] {
+/// Конец: точка, вопрос, восклицание.
+pub fn end(words: &[&str], ru: bool) -> Answer<END> {
     let mut net = Net::new(ru);
     // слои промежутка лежат раньше
-    let skip = (SLOTS * DIM + EXTRA + 1) * HIDDEN + (HIDDEN + 1) * HIDDEN / 2 + (HIDDEN / 2 + 1) * GAP;
+    let skip = (SLOTS * DIM + EXTRA + 1) * HIDDEN + (HIDDEN + 1) * MID + (MID + 1) * GAP;
     net.rest = &net.rest[skip * 4..];
     let n = words.len();
     let at = |i: Option<usize>| i.and_then(|i| words.get(i)).copied().unwrap_or("");
@@ -165,7 +185,7 @@ pub fn end(words: &[&str], ru: bool) -> [f32; END] {
     net.run(&x)
 }
 
-fn softmax<const N: usize>(s: [f32; N]) -> [f32; N] {
+pub fn softmax<const N: usize>(s: [f32; N]) -> [f32; N] {
     let top = s.iter().copied().fold(f32::MIN, f32::max);
     let e = s.map(|x| (x - top).exp());
     let sum: f32 = e.iter().sum();

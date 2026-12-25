@@ -32,6 +32,8 @@ pub struct Theme {
     pub dark: bool,
     pub side: Color,
     pub page: Color,
+    /// Карточка с настройками.
+    pub card: Color,
     pub ink: Color,
     pub muted: Color,
     pub line: Color,
@@ -57,7 +59,8 @@ pub struct Theme {
 const LIGHT: Theme = Theme {
     dark: false,
     side: hex(0xDDE1E4),
-    page: hex(0xF2F4F5),
+    page: hex(0xF0F2F4),
+    card: hex(0xFCFDFD),
     ink: hex(0x1B2126),
     muted: hex(0x57626B),
     line: hex(0xC3CACF),
@@ -78,8 +81,9 @@ const LIGHT: Theme = Theme {
 
 const DARK: Theme = Theme {
     dark: true,
-    side: hex(0x1A1D20),
-    page: hex(0x22262A),
+    side: hex(0x181B1D),
+    page: hex(0x1F2326),
+    card: hex(0x292E33),
     ink: hex(0xE9ECEE),
     muted: hex(0xA0AAB2),
     line: hex(0x434B52),

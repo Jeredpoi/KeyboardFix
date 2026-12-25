@@ -211,14 +211,15 @@ impl App {
         let (w, h, step) = ((col.w - gap) / 2.0, 50.0, 53.0);
         let rows = list.len().div_ceil(2);
         let top = col.y + 92.0;
+        for c in 0..2 {
+            let x = col.x - 12.0 + c as f32 * (w + gap + 12.0);
+            self.card(rect(x, top - 4.0, w + 12.0, rows as f32 * step + 5.0));
+        }
         for (i, lesson) in list.iter().enumerate() {
-            let r = rect(col.x - 12.0 + (i / rows) as f32 * (w + gap + 12.0), top + (i % rows) as f32 * step, w + 12.0, h);
+            let r = rect(col.x - 12.0 + (i / rows) as f32 * (w + gap + 12.0) + 4.0, top + (i % rows) as f32 * step, w + 4.0, h);
             let look = self.hit(Action::Lesson(i), r, 9.0, 1 + 4);
-            let base = if i == next { mix(t.page, t.key, if t.dark { 0.35 } else { 1.0 }) } else { t.page };
+            let base = if i == next { mix(t.card, t.side, 0.6) } else { t.card };
             self.g.fill(r, 9.0, mix(base, t.ink, look.hover * 0.05 + look.press * 0.04));
-            if i == next {
-                self.g.stroke(r, 9.0, t.line, 1.0);
-            }
             let text = rect(r.x + 12.0, r.y, r.w - 90.0, h);
             let about = match self.progress.best(lesson.id) {
                 Some(b) => format!("{}, точность {} %", speed(&b), b.accuracy),

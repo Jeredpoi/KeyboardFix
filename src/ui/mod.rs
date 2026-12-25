@@ -103,6 +103,7 @@ fn perform(hwnd: HWND, effect: Effect) {
                 ShellExecuteW(None, w!("open"), &HSTRING::from(keyboardfix::update::PAGE), None, None, SW_SHOWNORMAL);
             }
             Effect::Reload => post_core(ipc::WM_RELOAD),
+            Effect::Learned => post_core(ipc::WM_LEARNED),
             Effect::Restart => {
                 post_core(ipc::WM_QUIT_CORE);
                 let path = with(|a| a.path.clone());
@@ -135,6 +136,7 @@ fn post_core(msg: u32) {
 fn open_page(hwnd: HWND, page: usize) {
     update(hwnd, |a| match page {
         ipc::PAGE_TRAINER => a.go(Page::Trainer),
+        ipc::PAGE_MEMORY => a.go(Page::Memory),
         ipc::PAGE_UPDATE => {
             a.go(Page::Updates);
             a.check();
@@ -449,7 +451,7 @@ fn key_down(hwnd: HWND, msg: &MSG) -> bool {
             }
         }
         VK_DELETE => update(hwnd, |a| {
-            if let Some(f @ Action::Remove(..)) = a.focus {
+            if let Some(f @ (Action::Remove(..) | Action::Forget(..))) = a.focus {
                 a.act(f);
             }
         }),

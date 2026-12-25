@@ -8,6 +8,7 @@ mod tray;
 
 use keyboardfix::config::Config;
 use keyboardfix::engine::{Ctx, Edit, Engine};
+use keyboardfix::learn::Learned;
 use keyboardfix::{ipc, layout};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -28,6 +29,9 @@ const OFFICE: [&str; 5] = ["winword.exe", "powerpnt.exe", "onenote.exe", "wordpa
 const WM_SYNC_MOUSE: u32 = WM_APP + 3;
 const TIMER_REHOOK: usize = 1;
 const TIMER_ASK: usize = 2;
+const TIMER_LEARNED: usize = 3;
+/// Выученное пишем на диск не из обработчика клавиш, а чуть позже.
+const LEARNED_MS: u32 = 1000;
 /// Столько не печатают, прежде чем поставить "?".
 const ASK_MS: u32 = 1200;
 /// Автоповтор приходит чаще. Если дольше - отпускание клавиши мы пропустили
@@ -299,12 +303,29 @@ impl App {
         if k.time.wrapping_sub(std::mem::replace(&mut self.shift_tap, k.time)) < 350 {
             self.shift_tap = 0;
             if self.cfg.enabled
-                && let Some(edit) = self.engine.convert(k.time)
+                && let Some(edit) = self.convert(k.time)
             {
                 return Action::Replace(edit, None);
             }
         }
         Action::Pass
+    }
+
+    /// Pause: отменить или перевести. В исключённых программах ничему не учимся.
+    fn convert(&mut self, now: u32) -> Option<Edit> {
+        let cfg =
+            Config { learn: self.cfg.learn && !self.target.excluded, exclude: Vec::new(), messengers: Vec::new(), ..self.cfg };
+        self.engine.convert(now, &cfg)
+    }
+
+    fn save_learned(&mut self) {
+        if std::mem::take(&mut self.engine.news) {
+            self.engine.learned.save(&self.path);
+            let ui = find(ipc::UI_CLASS);
+            if !ui.is_null() {
+                unsafe { PostMessageW(ui, ipc::WM_RELOAD, 0, 0) };
+            }
+        }
     }
 
     /// Перестали печатать: возможно, пора поставить "?".
@@ -402,6 +423,7 @@ impl App {
             capitals: false,
             commas: false,
             ask: false,
+            learn: false,
             double_space: false,
             enter_end: false,
             exclude: Vec::new(),
@@ -415,12 +437,14 @@ impl App {
             // удержание не должно мигать раскладкой туда-сюда
             VK_PAUSE if held => {}
             VK_PAUSE => {
-                return match self.engine.convert(k.time) {
+                return match self.convert(k.time) {
                     Some(edit) => Action::Replace(edit, None),
                     None => Action::Pass,
                 };
             }
             VK_BACK => self.engine.backspace(),
+            VK_LEFT | VK_RIGHT if !shift => self.engine.arrow(vk == VK_LEFT, self.target.trusted, cfg),
+            VK_DELETE if !shift => self.engine.delete(self.target.trusted),
             VK_SPACE | VK_RETURN => {
                 let edit = if vk == VK_SPACE {
                     self.engine.space(k.time, held, cfg)
@@ -476,6 +500,9 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         _ => app.key_up(k),
                     };
                     app.sync_mouse_hook();
+                    if app.engine.news {
+                        SetTimer(app.hwnd, TIMER_LEARNED, LEARNED_MS, None);
+                    }
                     if std::mem::take(&mut app.ask_later) && app.engine.may_ask(&app.cfg) {
                         SetTimer(app.hwnd, TIMER_ASK, ASK_MS, None);
                     }
@@ -578,6 +605,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_SYNC_MOUSE => {
             with(App::sync_mouse_hook);
         }
+        ipc::WM_LEARNED => {
+            with(|app| app.engine.set_learned(Learned::load(&app.path)));
+        }
+        WM_TIMER if wp == TIMER_LEARNED => {
+            unsafe { KillTimer(hwnd, TIMER_LEARNED) };
+            with(App::save_learned);
+        }
         WM_TIMER if wp == TIMER_ASK => {
             unsafe { KillTimer(hwnd, TIMER_ASK) };
             if let Some(edit) = with(App::paused).flatten()
@@ -601,6 +635,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 1;
         }
         WM_DESTROY => {
+            with(App::save_learned);
             tray::remove(hwnd); // пока окно ещё существует
             unsafe { PostQuitMessage(0) }
         }
@@ -723,6 +758,7 @@ pub fn run() {
             shift_clean: false,
             accept_injected,
         };
+        app.engine.set_learned(Learned::load(&app.path));
         app.hook_keyboard();
         if app.kbd_hook.is_null() {
             MessageBoxW(

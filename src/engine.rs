@@ -3,7 +3,8 @@
 use crate::config::Config;
 use crate::lang::{core, freq, is_letter, wrong_layout, wrong_start};
 use crate::layout::swap;
-use crate::punct::{Tok, end_mark, new_sentence, punctuation, sure_question};
+use crate::learn::Learned;
+use crate::punct::{Tok, end_mark, new_sentence, punctuation, right, sure_question};
 
 /// Что находится перед курсором до начала буфера.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -26,11 +27,13 @@ struct Ch {
     auto_cap: bool,
     /// Знак препинания поставили мы.
     auto_mark: bool,
+    /// На этом знаке пользователя уже научились.
+    taught: bool,
 }
 
 impl Ch {
     fn new(c: char, ru: bool) -> Self {
-        Self { c, ru, held: false, auto_cap: false, auto_mark: false }
+        Self { c, ru, held: false, auto_cap: false, auto_mark: false, taught: false }
     }
     fn mark(c: char, ru: bool) -> Self {
         Self { auto_mark: true, ..Self::new(c, ru) }
@@ -60,6 +63,27 @@ struct Fixed {
     erased: bool,
 }
 
+/// Наш знак, который пользователь стёр: место, знак и начало слова после него.
+struct Erased {
+    at: usize,
+    mark: char,
+    next: String,
+}
+
+/// Слово, раскладку которого пользователь сменил сам: место, как было, как стало.
+struct Wish {
+    start: usize,
+    was: Vec<char>,
+    now: Vec<char>,
+}
+
+/// Текст, по которому ходят стрелками: сам он не правится, но видно, какие
+/// знаки пользователь убирает и ставит.
+struct Walk {
+    buf: Vec<Ch>,
+    at: usize,
+}
+
 const MAX: usize = 400;
 const DOUBLE_SPACE_MS: u32 = 500;
 /// Сколько ждать, пока окно переключит раскладку по нашей просьбе.
@@ -87,9 +111,17 @@ pub struct Engine {
     settled: usize,
     /// Место "?", поставленного за паузу: дальнейший набор может его снять.
     guess: Option<usize>,
+    erased: Vec<Erased>,
+    /// Текст на момент первого Backspace подряд.
+    whole: Vec<Ch>,
+    wish: Option<Wish>,
+    walk: Option<Walk>,
     last_space: Option<u32>,
     /// Предыдущая клавиша - Backspace.
     erasing: bool,
+    pub learned: Learned,
+    /// Выучено новое: пора сохранить.
+    pub news: bool,
     /// Меняется при каждом сбросе: отсекает опоздавшие ответы от окон.
     pub generation: u32,
 }
@@ -108,8 +140,14 @@ impl Default for Engine {
             keep_lower: None,
             settled: 0,
             guess: None,
+            erased: Vec::new(),
+            whole: Vec::new(),
+            wish: None,
+            walk: None,
             last_space: None,
             erasing: false,
+            learned: Learned::default(),
+            news: false,
             generation: 0,
         }
     }
@@ -202,7 +240,206 @@ fn obvious(raw: &[char], ru: bool) -> bool {
     conv.len() > 2 && freq(core(raw, ru), ru) == 0 && freq(conv, !ru) >= least
 }
 
+/// Предложение, в котором стоит символ `at`: слова, есть ли после них знаки,
+/// номер слова с этим символом и закончено ли предложение.
+struct Around {
+    words: Vec<String>,
+    closed: Vec<bool>,
+    i: usize,
+    ended: bool,
+    ru: bool,
+}
+
+fn around(buf: &[Ch], at: usize) -> Option<Around> {
+    let all = words(buf);
+    let here = all.iter().position(|&(a, b)| (a..b).contains(&at))?;
+    let ends = |i: usize| ends_sentence(&buf[all[i].0..all[i].1]);
+    let from = (0..here).rev().find(|&i| ends(i)).map_or(0, |i| i + 1);
+    let to = (here..all.len()).find(|&i| ends(i));
+    let sent = &all[from..to.map_or(all.len(), |i| i + 1)];
+    if sent.iter().any(|&(a, b)| layout_of(&buf[a..b]).is_none()) {
+        return None;
+    }
+    let (mut out, mut closed, mut i) = (Vec::new(), Vec::<bool>::new(), None);
+    for (k, &(a, b)) in sent.iter().enumerate() {
+        let t = tok(&buf[a..b]);
+        if t.text.is_empty() {
+            // отдельно стоящее тире
+            if let Some(c) = closed.last_mut() {
+                *c = true;
+            }
+            continue;
+        }
+        if k == here - from {
+            i = Some(out.len());
+        }
+        closed.push(!t.open);
+        out.push(t.text);
+    }
+    let i = i?;
+    let plain = |w: &String| w.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '\'');
+    (out[i.saturating_sub(1)..out.len().min(i + 2)].iter().all(plain)).then_some(Around {
+        words: out,
+        closed,
+        i,
+        ended: to.is_some(),
+        ru: buf[at].ru,
+    })
+}
+
 impl Engine {
+    /// Пользователь показал, какой знак нужен после слова с символом `at`:
+    /// 0 - никакого, 1 - запятая, 2 - тире.
+    fn teach_gap(&mut self, buf: &[Ch], at: usize, class: usize, done: bool) {
+        let Some(s) = around(buf, at) else { return };
+        let w: Vec<&str> = s.words.iter().map(String::as_str).collect();
+        if s.i + 1 >= w.len() {
+            return;
+        }
+        let mut closed = s.closed[..=s.i].to_vec();
+        closed[s.i] = false;
+        let right = right(&w, s.i, done || s.ended);
+        // и так поставили бы
+        if class > 0 && self.learned.gap(&w[..=s.i], &closed, right, s.ru)[class] > 0.6 {
+            return;
+        }
+        self.learned.teach_gap(&w[..=s.i], &closed, right, s.ru, class);
+        self.news = true;
+    }
+
+    /// То же о знаке в конце: 0 - точка, 1 - вопрос, 2 - восклицание.
+    fn teach_end(&mut self, buf: &[Ch], at: usize, class: usize) {
+        let Some(s) = around(buf, at) else { return };
+        let w: Vec<&str> = s.words[..=s.i].iter().map(String::as_str).collect();
+        if w.len() > 1 && self.learned.end(&w, s.ru)[class] < 0.5 {
+            self.learned.teach_end(&w, s.ru, class);
+            self.news = true;
+        }
+    }
+
+    /// Учится на том, что пользователь поправил в последнем предложении.
+    fn observe(&mut self, done: bool, cfg: &Config) {
+        let sent = self.sentence();
+        let Some(&(_, end)) = sent.last() else { return };
+        if !cfg.learn {
+            self.erased.clear();
+            self.wish = None;
+            return;
+        }
+        if let Some(w) = self.wish.take()
+            && self
+                .buf
+                .get(w.start..w.start + w.now.len())
+                .is_some_and(|x| x.iter().zip(&w.now).all(|(a, b)| lower(a.c) == lower(*b)))
+            && self.buf.get(w.start + w.now.len()).is_none_or(is_space)
+        {
+            self.learned.fix_word(&w.was.iter().collect::<String>(), &w.now.iter().collect::<String>().to_lowercase());
+            self.news = true;
+        }
+        let buf = self.buf.clone();
+        let last = &buf[end - 1];
+        let ended = ends_sentence(&buf[sent[sent.len() - 1].0..end]);
+        for (k, &(a, b)) in sent.iter().enumerate() {
+            let later = sent[k + 1..].iter().filter(|&&(a, b)| !tok(&buf[a..b]).text.is_empty()).count();
+            // чтобы понять место, нужны хотя бы два слова после него
+            if later < 2 && !(later == 1 && (done || ended)) {
+                continue;
+            }
+            // тире стоит отдельно - знак относится к слову перед ним
+            let dash = b - a == 1 && matches!(buf[a].c, '-' | '—' | '–');
+            let (at, class) = if dash && k > 0 { (sent[k - 1].1 - 1, 2) } else { (b - 1, 1) };
+            let c = &buf[b - 1];
+            if (dash || c.c == ',') && !c.auto_mark && !c.taught {
+                self.teach_gap(&buf, at, class, done);
+                self.buf[b - 1].taught = true;
+            }
+            if let Some(i) = self.erased.iter().position(|e| e.at == b) {
+                let e = self.erased.swap_remove(i);
+                let next = sent.get(k + 1).map(|&(a, b)| tok(&buf[a..b]).text).unwrap_or_default();
+                if c.c.is_alphanumeric() && e.mark != '-' && !e.next.is_empty() && next.starts_with(&e.next) {
+                    self.teach_gap(&buf, b - 1, 0, done);
+                }
+            }
+        }
+        let class = [".", "?", "!"].iter().position(|m| m.starts_with(last.c));
+        if let Some(class) = class.filter(|_| ended && !last.auto_mark && !last.taught) {
+            self.teach_end(&buf, end - 1, class);
+            self.buf[end - 1].taught = true;
+            self.erased.retain(|e| e.at + 1 != end);
+        } else if done && last.c.is_alphanumeric() && self.erased.iter().any(|e| e.at == end && e.mark == '?') {
+            self.teach_end(&buf, end - 1, 0);
+        }
+    }
+
+    /// Стрелка влево или вправо: курсор ушёл из конца текста.
+    pub fn arrow(&mut self, left: bool, trusted: bool, cfg: &Config) {
+        let walk = self.walk.take().or_else(|| {
+            let at = self.buf.len();
+            (at > 0).then(|| Walk { buf: std::mem::take(&mut self.buf), at })
+        });
+        self.reset(Ctx::Unknown, trusted);
+        self.walk = walk.filter(|_| cfg.learn).and_then(|w| {
+            let at = if left { w.at.checked_sub(1)? } else { w.at + 1 };
+            (at <= w.buf.len()).then_some(Walk { at, ..w })
+        });
+    }
+
+    /// Правка посреди текста: `None` - стёрли символ слева от курсора.
+    fn walked(&mut self, typed: Option<char>) {
+        let Some(mut w) = self.walk.take() else { return };
+        match typed {
+            None => {
+                let Some(at) = w.at.checked_sub(1) else { return };
+                let c = w.buf.remove(at);
+                w.at = at;
+                if c.auto_mark && c.c != '-' && at > 0 {
+                    // от " —" остаётся пробел: он тоже наш
+                    if !is_space(&c) {
+                        let end = w.buf[..at].iter().rposition(|c| !is_space(c));
+                        if let Some(end) = end {
+                            self.teach_gap(&w.buf, end, 0, false);
+                            if c.c == '?' && w.buf[at..].iter().all(is_space) {
+                                self.teach_end(&w.buf, end, 0);
+                            }
+                        }
+                    }
+                } else if !is_space(&c) && c.c.is_alphanumeric() {
+                    return;
+                }
+            }
+            Some(c) => {
+                let Some(end) = w.at.checked_sub(1).filter(|&i| w.buf[i].c.is_alphanumeric()) else { return };
+                let ru = w.buf[end].ru;
+                match c {
+                    ',' => self.teach_gap(&w.buf, end, 1, false),
+                    '.' | '?' | '!' => self.teach_end(&w.buf, end, usize::from(c == '?') + 2 * usize::from(c == '!')),
+                    _ => return,
+                }
+                w.buf.insert(w.at, Ch::new(c, ru));
+                w.at += 1;
+            }
+        }
+        self.walk = Some(w);
+    }
+
+    /// Delete: стёрли символ справа от курсора.
+    pub fn delete(&mut self, trusted: bool) {
+        let mut walk = self.walk.take();
+        self.reset(Ctx::Unknown, trusted);
+        if let Some(w) = &mut walk {
+            w.at += 1;
+        }
+        self.walk = walk.filter(|w| w.at <= w.buf.len());
+        self.walked(None);
+    }
+
+    /// Загружает выученное. Забытое в окне программы забывается сразу.
+    pub fn set_learned(&mut self, learned: Learned) {
+        self.learned = learned;
+        self.ignored.clear();
+        self.news = false;
+    }
+
     /// Курсор переместился. `trusted` - известно, что это поле для текста.
     pub fn reset(&mut self, ctx: Ctx, trusted: bool) {
         self.buf.clear();
@@ -215,6 +452,9 @@ impl Engine {
         self.keep_lower = None;
         self.settled = 0;
         self.guess = None;
+        self.erased.clear();
+        self.wish = None;
+        self.walk = None;
         self.last_space = None;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -231,7 +471,7 @@ impl Engine {
 
     /// Изменит ли что-нибудь клик мыши, после которого контекст станет `ctx`.
     pub fn cares_about_click(&self, ctx: Ctx) -> bool {
-        !self.buf.is_empty() || self.ctx != ctx
+        !self.buf.is_empty() || self.walk.is_some() || self.ctx != ctx
     }
 
     /// Не даёт буферу расти бесконечно.
@@ -244,6 +484,8 @@ impl Engine {
             self.keep_lower = None;
             self.settled = 0;
             self.guess = None;
+            self.erased.clear();
+            self.wish = None;
         }
     }
 
@@ -273,6 +515,7 @@ impl Engine {
 
     /// Буква или знак. `Some` - вместо клавиши надо выполнить правку: в ней уже есть этот символ.
     pub fn char(&mut self, c: char, ru: bool, held: bool, now: u32, cfg: &Config) -> Option<Edit> {
+        self.walked(Some(c));
         self.undo = None;
         self.last_space = None;
         self.erasing = false;
@@ -306,7 +549,7 @@ impl Engine {
         let mut to_ru = None;
         // Первое слово в незнакомом поле может быть паролем - оно ждёт пробела.
         if cfg.live && (self.trusted || all.len() > 1) {
-            let first = if cfg.layout { self.fix_layout(&all, false) } else { None };
+            let first = if cfg.layout { self.fix_layout(&all, false, cfg) } else { None };
             to_ru = first.map(|_| self.buf[a].ru);
             // после "?", поставленного за паузу, ещё неясно, новая ли это фраза
             if cfg.capitals && b - a <= 5 && self.guess.is_none() {
@@ -331,10 +574,18 @@ impl Engine {
     pub fn backspace(&mut self) {
         self.last_space = None;
         self.undo = None;
+        self.walked(None);
         let erasing = std::mem::replace(&mut self.erasing, true);
+        if !erasing {
+            self.whole = self.buf.clone();
+        }
         match self.buf.pop() {
             // поле то же самое: если оно было для текста, таким и осталось
-            None => self.reset(Ctx::Unknown, self.trusted),
+            None => {
+                let walk = self.walk.take();
+                self.reset(Ctx::Unknown, self.trusted);
+                self.walk = walk;
+            }
             Some(c) => {
                 let n = self.buf.len();
                 if c.auto_cap && !erasing {
@@ -343,6 +594,13 @@ impl Engine {
                 }
                 self.hold = self.hold.filter(|&h| n > h);
                 self.guess = self.guess.filter(|&g| n > g);
+                self.erased.retain(|e| e.at <= n);
+                self.wish = self.wish.take().filter(|w| n > w.start);
+                if c.auto_mark && !is_space(&c) {
+                    let rest = self.whole.get(n + 1..).unwrap_or_default();
+                    let next = words(rest).iter().map(|&(a, b)| tok(&rest[a..b]).text).find(|t| !t.is_empty());
+                    self.erased.push(Erased { at: n, mark: c.c, next: next.unwrap_or_default() });
+                }
                 self.settled = if c.auto_mark { n + 1 } else { self.settled.min(n + 1) };
                 if let Some(f) = &mut self.fixed {
                     f.erased |= n <= f.start;
@@ -353,9 +611,14 @@ impl Engine {
 
     /// Запоминает слово, которое не надо исправлять. "ghbdtn" не запоминается:
     /// это всегда "привет", и отмена относится только к этому месту.
-    fn ignore(&mut self, word: Vec<char>, ru: bool) {
+    fn ignore(&mut self, word: Vec<char>, ru: bool, cfg: &Config) {
         if obvious(&word, ru) {
             return;
+        }
+        // верно набранное слово никто и не тронет
+        if cfg.learn && (wrong_layout(&word, ru, false) || self.is_wanted(&word)) {
+            self.learned.keep_word(&word.iter().collect::<String>());
+            self.news = true;
         }
         if self.ignored.len() >= 64 {
             self.ignored.remove(0);
@@ -365,21 +628,27 @@ impl Engine {
 
     fn is_ignored(&self, word: &[char]) -> bool {
         let w: Vec<char> = word.iter().flat_map(|c| c.to_lowercase()).collect();
-        self.ignored.contains(&w)
+        self.ignored.contains(&w) || self.learned.keep.iter().any(|k| k.chars().eq(w.iter().copied()))
+    }
+
+    /// Слово, которое пользователь переводил сам.
+    fn is_wanted(&self, word: &[char]) -> bool {
+        self.learned.fix.iter().any(|k| k.chars().eq(word.iter().flat_map(|c| c.to_lowercase())))
     }
 
     /// Последнее слово больше не исправлять.
-    fn reject_last(&mut self) {
+    fn reject_last(&mut self, cfg: &Config) {
         let Some(&(a, b)) = words(&self.buf).last() else { return };
         self.hold = Some(a);
         if b < self.buf.len() {
-            self.ignore(chars(&self.buf[a..b]), self.buf[a].ru);
+            self.ignore(chars(&self.buf[a..b]), self.buf[a].ru, cfg);
         }
     }
 
     /// Пробел. `Some` - вместо него надо выполнить правку и затем послать пробел.
     pub fn space(&mut self, now: u32, held: bool, cfg: &Config) -> Option<Edit> {
         let prev = self.last_space.take();
+        self.walk = None;
         self.trim();
         self.undo = None;
         self.erasing = false;
@@ -400,6 +669,7 @@ impl Engine {
         if edit.is_none() {
             self.buf.push(Ch { held, ..Ch::new(' ', false) });
         }
+        self.observe(false, cfg);
         if !held {
             self.last_space = Some(now);
         }
@@ -430,6 +700,7 @@ impl Engine {
                 edit = fixed;
             }
         }
+        self.observe(true, cfg);
         let switching = self.switching;
         self.reset(Ctx::Start, self.trusted);
         self.switching = switching;
@@ -437,18 +708,21 @@ impl Engine {
     }
 
     /// Клавиша отмены: вернуть как было либо сменить раскладку последнего слова.
-    pub fn convert(&mut self, now: u32) -> Option<Edit> {
+    pub fn convert(&mut self, now: u32, cfg: &Config) -> Option<Edit> {
         self.last_space = None;
-        self.fixed = None;
+        let ours = self.fixed.take().map(|f| f.start);
         if let Some(u) = self.undo.take() {
             let to_ru = u.to_ru.map(|r| !r);
             self.switching = to_ru.map(|r| (r, now));
             let edit = diff(&self.buf, &u.before, to_ru);
-            self.buf = u.before;
+            let was = std::mem::replace(&mut self.buf, u.before);
+            if to_ru.is_none() && cfg.learn {
+                self.unlearn(&was);
+            }
             self.settled = self.buf.len() + 1;
             self.guess = None;
             if to_ru.is_some() {
-                self.reject_last();
+                self.reject_last(cfg);
             }
             // не ставить заглавную снова на следующей же букве
             self.keep_lower = words(&self.buf).last().map(|w| (w.0, self.buf[w.0].c)).filter(|k| k.1.is_lowercase());
@@ -456,11 +730,45 @@ impl Engine {
         }
         let &(a, b) = words(&self.buf).last()?;
         let before = self.buf.clone();
+        let (was, ru) = (chars(&self.buf[a..b]), self.buf[a].ru);
         flip(&mut self.buf[a..b]);
+        // вторая отмена подряд - передумали; настоящие слова наугад не меняем
+        let back = self.wish.take().is_some_and(|w| w.start == a);
+        if cfg.learn
+            && !back
+            && ours != Some(a)
+            && was.len() > 2
+            && freq(core(&was, ru), ru) == 0
+            && !wrong_layout(&was, ru, false)
+        {
+            self.wish = Some(Wish { start: a, was, now: chars(&self.buf[a..b]) });
+        }
         let to_ru = self.buf[b - 1].ru;
         self.switching = Some((to_ru, now));
-        self.reject_last();
+        self.reject_last(cfg);
         Some(diff(&before, &self.buf, Some(to_ru)))
+    }
+
+    /// Отменили знаки, которые были в `was`: в таких местах они не нужны.
+    fn unlearn(&mut self, was: &[Ch]) {
+        let new: Vec<usize> =
+            (0..was.len()).filter(|&i| was[i].auto_mark && self.buf.get(i).is_none_or(|c| c.c != was[i].c)).collect();
+        // дефис склеивает слова: счёт слов собьётся
+        if new.iter().any(|&i| was[i].c == '-') {
+            return;
+        }
+        let real = |b: &[Ch]| words(b).into_iter().filter(|&(a, z)| !tok(&b[a..z]).text.is_empty()).collect::<Vec<_>>();
+        let now = real(&self.buf);
+        let buf = self.buf.clone();
+        for i in new {
+            let k = real(&was[..i]).len();
+            let Some(&(_, b)) = k.checked_sub(1).and_then(|k| now.get(k)) else { continue };
+            match was[i].c {
+                '?' if k == now.len() => self.teach_end(&buf, b - 1, 0),
+                ' ' => {}
+                _ => self.teach_gap(&buf, b - 1, 0, false),
+            }
+        }
     }
 
     /// Слова текущего предложения.
@@ -474,7 +782,7 @@ impl Engine {
     /// Знак в конце последнего предложения.
     fn mark(&self) -> char {
         let toks: Vec<Tok> = self.sentence().iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
-        end_mark(&toks, self.buf.iter().rev().any(|c| c.ru))
+        end_mark(&toks, self.buf.iter().rev().any(|c| c.ru), &self.learned)
     }
 
     /// Расставляет знаки в последнем предложении. `done` - оно закончено.
@@ -487,7 +795,7 @@ impl Engine {
             return;
         }
         let toks: Vec<Tok> = sent.iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
-        let mut marks = punctuation(&toks, ru, done);
+        let mut marks = punctuation(&toks, ru, done, &self.learned);
         if let Some(g) = self.guess.take_if(|g| *g < a) {
             // "как дела?" - и продолжили: новая это фраза или та же
             let ended = sent.len() == 1 && {
@@ -496,7 +804,7 @@ impl Engine {
                     all.iter().take(all.len() - 1).rposition(|&(a, b)| ends_sentence(&self.buf[a..b])).map_or(0, |i| i + 1);
                 let mut t: Vec<Tok> = all[from..].iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
                 t.push(tok(&self.buf[a..b]));
-                new_sentence(&t, ru, done)
+                new_sentence(&t, ru, done, &self.learned)
             };
             if !ended && self.buf.get(g).is_some_and(|c| c.auto_mark) {
                 self.buf.remove(g);
@@ -555,7 +863,7 @@ impl Engine {
             return None;
         }
         let toks: Vec<Tok> = sent.iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
-        if !sure_question(&toks, ru) {
+        if !sure_question(&toks, ru, &self.learned) {
             return None;
         }
         self.buf.insert(b, Ch::mark('?', ru));
@@ -568,7 +876,7 @@ impl Engine {
 
     /// Меняет раскладку последнего слова, если она неверна.
     /// Возвращает номер первого изменённого слова.
-    fn fix_layout(&mut self, all: &[(usize, usize)], complete: bool) -> Option<usize> {
+    fn fix_layout(&mut self, all: &[(usize, usize)], complete: bool, cfg: &Config) -> Option<usize> {
         let mut first = all.len() - 1;
         let (a, b) = all[first];
         let raw = chars(&self.buf[a..b]);
@@ -581,7 +889,7 @@ impl Engine {
         });
         if self.hold == Some(a) {
             if complete {
-                self.ignore(raw, layout);
+                self.ignore(raw, layout, cfg);
             }
             return None;
         }
@@ -589,7 +897,7 @@ impl Engine {
         // начало отменённого слова: ждём, пока станет ясно, оно ли это
         let maybe_ignored = !complete && self.ignored.iter().any(|i| i.starts_with(&lower));
         let wrong = if complete { wrong_layout } else { wrong_start };
-        if maybe_ignored || self.is_ignored(&raw) || !wrong(&raw, layout, confirmed) {
+        if maybe_ignored || self.is_ignored(&raw) || !(wrong(&raw, layout, confirmed) || complete && self.is_wanted(&raw)) {
             return None;
         }
         if let Some(f) = self.fixed.take_if(|f| f.erased && f.ru == layout && f.start == a)
@@ -598,7 +906,7 @@ impl Engine {
         {
             self.hold = Some(a);
             if complete {
-                self.ignore(raw, layout);
+                self.ignore(raw, layout, cfg);
             }
             return None;
         }
@@ -637,7 +945,7 @@ impl Engine {
         let &(a, b) = all.last()?;
         layout_of(&self.buf[a..b])?;
 
-        let first = if cfg.layout { self.fix_layout(&all, true) } else { None };
+        let first = if cfg.layout { self.fix_layout(&all, true, cfg) } else { None };
         let to_ru = first.map(|_| self.buf[a].ru);
         if let Some(ru) = to_ru {
             self.switching = Some((ru, now));
@@ -836,7 +1144,7 @@ mod tests {
         f.typed("привет ", true);
         assert_eq!(f.text, "Привет ");
         for want in [("ghbdtn ", false), ("привет ", true), ("ghbdtn ", false)] {
-            let ed = f.e.convert(f.now);
+            let ed = f.e.convert(f.now, &f.cfg);
             f.apply(ed);
             assert_eq!((f.text.as_str(), f.ru), want);
         }
@@ -929,7 +1237,7 @@ mod tests {
         let mut f = Field::new(false);
         f.typed("автозамена ", true);
         assert_eq!(f.text, "Автозамена ");
-        let ed = f.e.convert(f.now);
+        let ed = f.e.convert(f.now, &f.cfg);
         f.apply(ed);
         f.typed("автозамена ", true);
         assert_eq!(f.text, "fdnjpfvtyf fdnjpfvtyf ");
@@ -960,7 +1268,7 @@ mod tests {
             // то же после отмены
             f.switch(false);
             f.typed("привет ", true);
-            let ed = f.e.convert(f.now);
+            let ed = f.e.convert(f.now, &f.cfg);
             f.apply(ed);
             f.keys(&"\u{8}".repeat(7));
             f.typed("привет ", true);
@@ -1082,7 +1390,7 @@ mod tests {
         let mut f = live(false);
         f.keys("ghb");
         assert_eq!(f.text, "При");
-        let ed = f.e.convert(f.now);
+        let ed = f.e.convert(f.now, &f.cfg);
         f.apply(ed);
         assert_eq!((f.text.as_str(), f.ru), ("Ghb", false));
         f.keys("dtn ");
@@ -1093,7 +1401,7 @@ mod tests {
         // отмена, когда слово уже дописано
         let mut f = live(false);
         f.typed("привет", true);
-        let ed = f.e.convert(f.now);
+        let ed = f.e.convert(f.now, &f.cfg);
         f.apply(ed);
         assert_eq!((f.text.as_str(), f.ru), ("Ghbdtn", false));
         f.keys("s ");
@@ -1106,7 +1414,7 @@ mod tests {
         f.stuck = true;
         f.keys("ghbdtn ");
         assert_eq!(f.text, "Привет ");
-        let ed = f.e.convert(f.now);
+        let ed = f.e.convert(f.now, &f.cfg);
         f.apply(ed);
         assert_eq!(f.text, "Ghbdtn ");
     }
@@ -1115,7 +1423,7 @@ mod tests {
     fn undo_live_capital() {
         let mut f = live(true);
         f.keys("п");
-        let ed = f.e.convert(f.now);
+        let ed = f.e.convert(f.now, &f.cfg);
         f.apply(ed);
         f.keys("ривет ");
         assert_eq!(f.text, "привет ");
@@ -1137,7 +1445,7 @@ mod tests {
         f.keys("ю");
         assert_eq!(f.text, "Ю");
         f.e.undo = None;
-        let ed = f.e.convert(f.now);
+        let ed = f.e.convert(f.now, &f.cfg);
         f.apply(ed);
         assert_eq!(f.text, ".");
     }
@@ -1195,5 +1503,105 @@ mod tests {
         assert!(f.e.buf.len() <= MAX + 1);
         f.keys(&" ".repeat(MAX * 2));
         assert!(f.e.buf.len() <= MAX + 1);
+    }
+
+    /// Стирает `n` символов.
+    fn erase(f: &mut Field, n: usize) {
+        f.keys(&"\u{8}".repeat(n));
+    }
+
+    #[test]
+    fn erased_mark_is_not_needed_next_time() {
+        let mut f = Field::new(true);
+        f.keys("ты молодец что ");
+        f.text.clear();
+        f.e.reset(Ctx::Start, false);
+        f.keys("я думаю что ты ");
+        assert_eq!(f.text, "Я думаю, что ты ");
+        erase(&mut f, 9);
+        f.keys(" что ты прав ");
+        assert_eq!(f.text, "Я думаю что ты прав ");
+        assert_eq!(f.e.learned.marks, 1);
+        f.keys("\n");
+        f.text.clear();
+        f.e.reset(Ctx::Start, false);
+        f.keys("я думаю что ты прав ");
+        assert_eq!(f.text, "Я думаю что ты прав ");
+    }
+
+    #[test]
+    fn rewriting_teaches_nothing() {
+        let mut f = Field::new(true);
+        f.keys("я думаю что ты ");
+        erase(&mut f, 9);
+        f.keys(" о тебе часто ");
+        assert_eq!((f.text.as_str(), f.e.learned.marks), ("Я думаю о тебе часто ", 0));
+    }
+
+    #[test]
+    fn undone_mark_is_learned() {
+        let mut f = Field::new(true);
+        f.keys("я думаю что ");
+        let ed = f.e.convert(f.now, &f.cfg);
+        f.apply(ed);
+        assert_eq!((f.text.as_str(), f.e.learned.marks), ("Я думаю что ", 1));
+        assert!(f.e.learned.refused("думаю", "что", 1));
+    }
+
+    #[test]
+    fn own_marks_are_learned() {
+        let mut f = Field::new(true);
+        for _ in 0..4 {
+            f.keys("зелёный, квадратный стол\n");
+        }
+        assert!(f.e.learned.marks > 0);
+        f.text.clear();
+        f.keys("зелёный квадратный стол ");
+        assert_eq!(f.text, "Зелёный, квадратный стол ");
+        let mut f = Field::new(true);
+        f.cfg.learn = false;
+        f.keys("зелёный, квадратный стол\n");
+        assert_eq!(f.e.learned, Learned::default());
+    }
+
+    #[test]
+    fn learns_from_arrows() {
+        let mut f = Field::new(true);
+        f.keys("я думаю что ты ");
+        for _ in 0..8 {
+            f.e.arrow(true, false, &f.cfg);
+        }
+        f.e.backspace();
+        assert!(f.e.learned.refused("думаю", "что", 1), "{}", f.e.learned.marks);
+        let mut f = Field::new(true);
+        f.keys("я думаю что ты ");
+        for _ in 0..9 {
+            f.e.arrow(true, false, &f.cfg);
+        }
+        f.e.delete(false);
+        assert!(f.e.learned.refused("думаю", "что", 1));
+    }
+
+    #[test]
+    fn converted_word_is_remembered() {
+        let mut f = Field::new(false);
+        f.keys("rhfcfdxbr");
+        let ed = f.e.convert(f.now, &f.cfg);
+        f.apply(ed);
+        f.keys(" ");
+        let known = f.e.learned.fix.clone();
+        // словарное слово программа перевела сама, запоминать нечего
+        assert!(known.is_empty(), "{known:?}");
+        let mut f = Field::new(false);
+        f.keys("ukzwm");
+        let ed = f.e.convert(f.now, &f.cfg);
+        f.apply(ed);
+        f.keys(" ");
+        assert_eq!(f.text, "Гляць ");
+        assert_eq!(f.e.learned.fix, ["ukzwm"]);
+        f.switch(false);
+        f.cfg.live = false;
+        f.keys("ukzwm ");
+        assert_eq!(f.text.to_lowercase(), "гляць гляць ");
     }
 }

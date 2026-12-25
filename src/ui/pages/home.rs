@@ -9,6 +9,8 @@ use crate::ui::theme::{alpha, mix};
 
 const CAPS: usize = 6;
 const GAP: f32 = 8.0;
+/// Сколько длится сценка при открытии окна.
+const INTRO: f32 = 1.8;
 
 /// Клавиши последнего слова в поле: видно, что нажаты те же, а язык другой.
 #[derive(Default)]
@@ -30,12 +32,15 @@ fn key(c: char) -> Key {
     }
 }
 
-const LAYOUT: [(&str, &str, &str); 3] = [
+/// Ключ из Config::flags, название, пояснение.
+type Row = (&'static str, &'static str, &'static str);
+
+const LAYOUT: [Row; 3] = [
     ("layout", "Исправлять раскладку", "ghbdtn превращается в «привет»"),
     ("live", "Исправлять на лету", "По первым буквам, не дожидаясь пробела"),
     ("double_shift", "Двойной Shift", "Переводит последнее слово, как Pause"),
 ];
-const TEXT: [(&str, &str, &str); 6] = [
+const TEXT: [Row; 6] = [
     ("capitals", "Заглавные буквы", "В начале каждого предложения"),
     ("cap_after_click", "Заглавная после щелчка", "Во всех программах, не только в чатах"),
     ("commas", "Знаки препинания", "Запятые, тире, дефисы и концы фраз"),
@@ -71,36 +76,23 @@ impl App {
         let mut flags = self.cfg.clone();
         let flags = flags.flags().map(|(k, v)| (k, *v));
         let is_on = |k: &str| flags.iter().any(|f| f.0 == k && f.1);
-        let (gap, row) = (56.0, 52.0);
-        let w = (col.w - gap) / 2.0;
-        let top = slab.bottom() + 26.0;
-        let right = col.x + w + gap;
+        let rows = |list: &[Row]| list.iter().map(|&(k, a, b)| (a, b, is_on(k), Action::Flag(k))).collect::<Vec<_>>();
+        let gap = 24.0;
+        let w = (slab.w - gap) / 2.0;
+        let top = slab.bottom() + 18.0;
 
-        self.heading("Раскладка", col.x, top);
-        let mut y = top + 30.0;
-        for (key, title, about) in LAYOUT {
-            self.toggle(title, about, is_on(key), rect(col.x, y, w, row), Action::Flag(key));
-            y += row;
-        }
-        y += 18.0;
-        self.heading("Запуск", col.x, y);
-        y += 30.0;
-        let on = self.autostart;
-        self.toggle("Вместе с Windows", "Сразу после входа, значок в трее", on, rect(col.x, y, w, row), Action::Autostart);
-        let left = y + row;
-
-        self.heading("Текст", right, top);
-        y = top + 30.0;
-        for (key, title, about) in TEXT {
-            self.toggle(title, about, is_on(key), rect(right, y, w, row), Action::Flag(key));
-            y += row;
-        }
-        left.max(y)
+        let y = self.switches("Раскладка", &rows(&LAYOUT), slab.x, top, w);
+        let system = [
+            ("Учиться на исправлениях", "Что запомнено, видно на странице «Память»", is_on("learn"), Action::Flag("learn")),
+            ("Вместе с Windows", "Сразу после входа, значок в трее", self.autostart, Action::Autostart),
+        ];
+        let left = self.switches("Программа", &system, slab.x, y + 20.0, w);
+        left.max(self.switches("Текст", &rows(&TEXT), slab.x + w + gap, top, w))
     }
 
     fn keyboard(&mut self, slab: Rect) {
         let t = self.theme;
-        self.g.fill(slab, 16.0, t.slab);
+        self.g.shade(slab, 16.0, mix(t.slab, t.key, 0.07), t.slab);
         let pad = 18.0;
         let (x, y, h) = (slab.x + pad, slab.y + pad, 92.0);
         let on = self.cfg.enabled;
@@ -108,10 +100,18 @@ impl App {
         let cap = ((slab.w - pad * 2.0 - 238.0) / CAPS as f32 - GAP).min(80.0);
         let sample: Vec<Key> = "ghbdtn".chars().map(|c| Key { is_ru: on, ..key(c) }).collect();
         let keys = if self.strip.0.is_empty() { sample } else { self.strip.0.clone() };
+        let intro = self.animate && self.strip.0.is_empty() && self.clock() < INTRO;
+        self.moving |= intro;
         for i in 0..CAPS {
             let r = rect(x + i as f32 * (cap + GAP), y, cap, h);
-            let press = self.anim((Action::Key(i as u32), 1), 0.0, 9.0);
-            let found = keys.get(i).copied();
+            let mut press = self.anim((Action::Key(i as u32), 1), 0.0, 9.0);
+            let mut found = keys.get(i).copied();
+            if intro {
+                // при открытии слово набирается латиницей и само становится русским
+                let since = self.clock() - 0.35 - i as f32 * 0.13;
+                press = press.max((1.0 - (since / 0.09 - 1.0).abs()).max(0.0));
+                found = found.map(|k| Key { is_ru: k.is_ru && self.clock() > INTRO - 0.35, ..k });
+            }
             // язык перетекает по клавишам слева направо
             let ru_now = found.is_some_and(|k| k.is_ru);
             let lit = self.anim((Action::Key(i as u32), 2), f32::from(ru_now), 18.0 - 2.0 * i as f32);
@@ -145,6 +145,8 @@ impl App {
         let r = rect(x, y + h + GAP, slab.w - pad * 2.0, slab.bottom() - pad - y - h - GAP);
         self.hit_on_slab(Action::Edit(Field::Try), r, 9.0);
         let top = self.g.cap(r, 0.0, t.key, t.key_side);
+        // у настоящего поля ввода внутри ровный фон
+        self.g.fill(top, 9.0, t.key);
         if self.focus == Some(Action::Edit(Field::Try)) && self.active {
             self.g.stroke(rect(top.x + 14.0, top.bottom() - 7.0, top.w - 28.0, 2.0), 1.0, alpha(t.latin, 0.55), 2.0);
         }
