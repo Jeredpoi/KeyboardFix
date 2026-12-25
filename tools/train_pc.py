@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Обучение пунктуации KeyboardFix на своём компьютере с видеокартой NVIDIA.
 
-Запуск:  python train_pc.py
+Запуск:  двойной щелчок или  python train_pc.py
 Скрипт сам поставит PyTorch, скачает тексты, обучит сеть и положит рядом
 два файла: kbfix-ru.bin и kbfix-en.bin.
 
@@ -615,4 +615,20 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print("\n" + e.code)
+            e.code = 1
+        raise
+    except subprocess.CalledProcessError:
+        print("\nНе получилось поставить PyTorch. Проверьте интернет и запустите ещё раз.")
+        sys.exit(1)
+    finally:
+        # при запуске двойным щелчком окно не должно закрыться сразу
+        if os.name == "nt" and "--ready" not in sys.argv and sys.stdin and sys.stdin.isatty():
+            try:
+                input("\nНажмите Enter, чтобы закрыть окно")
+            except (EOFError, KeyboardInterrupt):
+                pass
