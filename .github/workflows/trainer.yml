@@ -1,0 +1,23 @@
+# Скрипт обучения должен запускаться на чистой Windows
+name: trainer
+on:
+  pull_request:
+    paths: [tools/train_pc.py, .github/workflows/trainer.yml]
+permissions:
+  contents: read
+jobs:
+  trainer:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python tools/train_pc.py --cpu --limit 60000 --ru 1 --en 0.5 --batch 64 --show 15
+      - name: Повторный запуск продолжает, а не начинает заново
+        shell: bash
+        run: |
+          python tools/train_pc.py --cpu --limit 60000 --ru 1.5 --en 0 --batch 64 --show 15 | tee log.txt
+          grep -q "продолжаю" log.txt
+          ls -l tools/*.bin
