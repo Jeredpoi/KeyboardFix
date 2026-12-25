@@ -130,6 +130,10 @@ fn main() {
             ("", "ghbdtn \u{13}", 20, "Ghbdtn "),
             // отмена не отучает от обычного слова
             ("", "ghbdtn rfr ltkf", 20, "Привет, как дела"),
+            // \u{2} - пауза: вопрос получает знак сам, а продолжение его снимает
+            ("", "ghbdtn rfr ltkf\u{2}", 20, "Привет, как дела?"),
+            ("", "rfr ltkf\u{2} e ", 20, "Как дела у "),
+            ("", "rnj nj crfpfk xnj ns ghfd  ", 20, "Кто-то сказал, что ты прав. "),
         ];
         for (init, keys, gap, want) in cases {
             // Esc сбрасывает буфер программы
@@ -141,6 +145,13 @@ fn main() {
             SendMessageW(hwnd, 0xB1, 1000, 1000);
             let mut slowest = 0;
             for c in keys.chars() {
+                if c == '\u{2}' {
+                    let end = std::time::Instant::now() + std::time::Duration::from_millis(1600);
+                    while std::time::Instant::now() < end {
+                        pump(10);
+                    }
+                    continue;
+                }
                 if c == '\u{1}' {
                     let mut p = POINT { x: 400, y: 8 };
                     windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);

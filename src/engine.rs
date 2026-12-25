@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::lang::{core, freq, is_letter, wrong_layout, wrong_start};
 use crate::layout::swap;
-use crate::punct::{Tok, commas, end_mark};
+use crate::punct::{Tok, end_mark, new_sentence, punctuation, sure_question};
 
 /// Что находится перед курсором до начала буфера.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24,11 +24,16 @@ struct Ch {
     held: bool,
     /// Заглавной её сделали мы.
     auto_cap: bool,
+    /// Знак препинания поставили мы.
+    auto_mark: bool,
 }
 
 impl Ch {
     fn new(c: char, ru: bool) -> Self {
-        Self { c, ru, held: false, auto_cap: false }
+        Self { c, ru, held: false, auto_cap: false, auto_mark: false }
+    }
+    fn mark(c: char, ru: bool) -> Self {
+        Self { auto_mark: true, ..Self::new(c, ru) }
     }
 }
 
@@ -78,6 +83,10 @@ pub struct Engine {
     switching: Option<(bool, u32)>,
     /// Нашу заглавную стёрли: (место, буква). Та же буква там останется строчной.
     keep_lower: Option<(usize, char)>,
+    /// Знаки до этого места пользователь отменил или стёр - не ставим их снова.
+    settled: usize,
+    /// Место "?", поставленного за паузу: дальнейший набор может его снять.
+    guess: Option<usize>,
     last_space: Option<u32>,
     /// Предыдущая клавиша - Backspace.
     erasing: bool,
@@ -97,6 +106,8 @@ impl Default for Engine {
             hold: None,
             switching: None,
             keep_lower: None,
+            settled: 0,
+            guess: None,
             last_space: None,
             erasing: false,
             generation: 0,
@@ -202,6 +213,8 @@ impl Engine {
         self.hold = None;
         self.switching = None;
         self.keep_lower = None;
+        self.settled = 0;
+        self.guess = None;
         self.last_space = None;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -229,6 +242,8 @@ impl Engine {
             self.fixed = None;
             self.hold = None;
             self.keep_lower = None;
+            self.settled = 0;
+            self.guess = None;
         }
     }
 
@@ -263,6 +278,12 @@ impl Engine {
         self.erasing = false;
         self.trim();
         let before = self.buf.clone();
+        // "как дела?" - и дописали "ть" или поставили знак сами
+        let guessed = self.guess.is_some_and(|g| g + 1 == self.buf.len());
+        if guessed {
+            self.buf.pop();
+            self.guess = None;
+        }
         self.buf.push(Ch { held, ..Ch::new(c, ru) });
         let raw = self.buf.clone();
 
@@ -271,7 +292,8 @@ impl Engine {
             if ru == want || now.wrapping_sub(since) > SWITCH_MS {
                 self.switching = None;
             } else {
-                flip(&mut self.buf[before.len()..]);
+                let n = self.buf.len();
+                flip(&mut self.buf[n - 1..]);
             }
         }
         // перевод запоздавших букв - не исправление, отменять его нечего
@@ -286,13 +308,14 @@ impl Engine {
         if cfg.live && (self.trusted || all.len() > 1) {
             let first = if cfg.layout { self.fix_layout(&all, false) } else { None };
             to_ru = first.map(|_| self.buf[a].ru);
-            if cfg.capitals && b - a <= 5 {
+            // после "?", поставленного за паузу, ещё неясно, новая ли это фраза
+            if cfg.capitals && b - a <= 5 && self.guess.is_none() {
                 for i in first.unwrap_or(all.len() - 1)..all.len() {
                     self.capitalize(&all, i, false);
                 }
             }
         }
-        if self.buf == raw {
+        if self.buf == raw && !guessed {
             return None;
         }
         let edit = diff(&before, &self.buf, to_ru);
@@ -319,6 +342,8 @@ impl Engine {
                     self.keep_lower = Some((n, lower(c.c)));
                 }
                 self.hold = self.hold.filter(|&h| n > h);
+                self.guess = self.guess.filter(|&g| n > g);
+                self.settled = if c.auto_mark { n + 1 } else { self.settled.min(n + 1) };
                 if let Some(f) = &mut self.fixed {
                     f.erased |= n <= f.start;
                 }
@@ -362,13 +387,16 @@ impl Engine {
             let n = self.buf.len();
             if n >= 2 && is_space(&self.buf[n - 1]) && self.buf[n - 2].c.is_alphanumeric() {
                 let before = self.buf.clone();
-                let (mark, ru) = (self.mark(), self.buf[n - 2].ru);
                 self.buf.pop();
-                self.buf.push(Ch::new(mark, ru));
+                if cfg.commas {
+                    self.punctuate(true, cfg);
+                }
+                let (mark, ru) = (self.mark(), self.buf.last()?.ru);
+                self.buf.push(Ch::mark(mark, ru));
                 return self.finish(before, None);
             }
         }
-        let edit = if self.buf.last().is_some_and(|c| !is_space(c)) { self.fix_word(now, cfg) } else { None };
+        let edit = if self.buf.last().is_some_and(|c| !is_space(c)) { self.fix_word(now, false, cfg) } else { None };
         if edit.is_none() {
             self.buf.push(Ch { held, ..Ch::new(' ', false) });
         }
@@ -385,7 +413,7 @@ impl Engine {
         let mut edit = None;
         // Одиночное слово вне мессенджера может быть паролем или логином.
         if (messenger || count >= 2) && before.last().is_some_and(|c| !is_space(c)) {
-            let fixed = self.fix_word(now, cfg);
+            let fixed = self.fix_word(now, true, cfg);
             if fixed.is_some() {
                 self.buf.pop(); // пробел, добавленный finish
             }
@@ -393,9 +421,10 @@ impl Engine {
             let plain =
                 words(&self.buf).last().is_some_and(|&(a, b)| self.buf[a..b].iter().all(|c| c.c.is_alphabetic() && !c.held));
             let in_sentence = self.sentence().len();
-            if cfg.enter_end && messenger && !shift && plain && in_sentence >= 2 {
-                let mark = self.mark();
-                self.buf.push(Ch::new(mark, false));
+            let mark = if cfg.enter_end && !shift && plain { self.mark() } else { ' ' };
+            // вне мессенджера Enter - это и заголовок, и поиск: там только явный вопрос
+            if if messenger { mark != ' ' && (in_sentence >= 2 || mark == '?') } else { mark == '?' && in_sentence >= 2 } {
+                self.buf.push(Ch::mark(mark, false));
                 edit = Some(diff(&before, &self.buf, to_ru));
             } else {
                 edit = fixed;
@@ -416,6 +445,8 @@ impl Engine {
             self.switching = to_ru.map(|r| (r, now));
             let edit = diff(&self.buf, &u.before, to_ru);
             self.buf = u.before;
+            self.settled = self.buf.len() + 1;
+            self.guess = None;
             if to_ru.is_some() {
                 self.reject_last();
             }
@@ -440,9 +471,99 @@ impl Engine {
         w[from..].to_vec()
     }
 
+    /// Знак в конце последнего предложения.
     fn mark(&self) -> char {
         let toks: Vec<Tok> = self.sentence().iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
-        end_mark(&toks)
+        end_mark(&toks, self.buf.iter().rev().any(|c| c.ru))
+    }
+
+    /// Расставляет знаки в последнем предложении. `done` - оно закончено.
+    fn punctuate(&mut self, done: bool, cfg: &Config) {
+        let sent = self.sentence();
+        let Some(&(a, b)) = sent.last() else { return };
+        let ru = self.buf[b - 1].ru;
+        if sent.iter().any(|&(a, b)| layout_of(&self.buf[a..b]).is_none()) || !self.buf[a..b].iter().any(|c| c.c.is_alphabetic())
+        {
+            return;
+        }
+        let toks: Vec<Tok> = sent.iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
+        let mut marks = punctuation(&toks, ru, done);
+        if let Some(g) = self.guess.take_if(|g| *g < a) {
+            // "как дела?" - и продолжили: новая это фраза или та же
+            let ended = sent.len() == 1 && {
+                let all = words(&self.buf[..g]);
+                let from =
+                    all.iter().take(all.len() - 1).rposition(|&(a, b)| ends_sentence(&self.buf[a..b])).map_or(0, |i| i + 1);
+                let mut t: Vec<Tok> = all[from..].iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
+                t.push(tok(&self.buf[a..b]));
+                new_sentence(&t, ru, done)
+            };
+            if !ended && self.buf.get(g).is_some_and(|c| c.auto_mark) {
+                self.buf.remove(g);
+                return;
+            }
+        }
+        marks.retain(|m| sent[m.0].1 >= self.settled);
+        marks.sort_unstable_by_key(|m| m.0);
+        for (i, m) in marks.into_iter().rev() {
+            let at = sent[i].1;
+            match m {
+                // "кто то" -> "кто-то"
+                '-' => {
+                    if self.buf.get(at).is_some_and(is_space) {
+                        self.buf[at] = Ch::mark('-', ru);
+                    }
+                }
+                '—' => {
+                    self.buf.insert(at, Ch::mark('—', ru));
+                    self.buf.insert(at, Ch::mark(' ', ru));
+                }
+                _ => self.buf.insert(at, Ch::mark(m, ru)),
+            }
+        }
+        if cfg.capitals {
+            let all = words(&self.buf);
+            for i in all.len().saturating_sub(3)..all.len() {
+                self.capitalize(&all, i, true);
+            }
+        }
+    }
+
+    /// Можно ли за паузу решить, что вопрос закончен.
+    pub fn may_ask(&self, cfg: &Config) -> bool {
+        cfg.ask && self.guess.is_none() && self.buf.iter().filter(|c| is_space(c)).count() >= 1
+    }
+
+    /// Печатать перестали. Если набран законченный вопрос - ставит "?".
+    pub fn idle(&mut self, cfg: &Config) -> Option<Edit> {
+        let before = self.buf.clone();
+        let trail = self.buf.iter().rev().take_while(|c| is_space(c)).count();
+        let sent = self.sentence();
+        let &(a, b) = sent.last()?;
+        if !self.may_ask(cfg)
+            || sent.len() < 2
+            || trail > 1
+            || b < self.settled
+            || !self.buf[a..b].iter().all(|c| c.c.is_alphabetic() || c.c == '-')
+            || sent.iter().any(|&(a, b)| layout_of(&self.buf[a..b]).is_none())
+        {
+            return None;
+        }
+        let ru = self.buf[b - 1].ru;
+        // недописанное слово
+        if freq(&chars(&self.buf[a..b]), ru) == 0 {
+            return None;
+        }
+        let toks: Vec<Tok> = sent.iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
+        if !sure_question(&toks, ru) {
+            return None;
+        }
+        self.buf.insert(b, Ch::mark('?', ru));
+        self.guess = Some(b);
+        self.last_space = None;
+        let edit = diff(&before, &self.buf, None);
+        self.undo = Some(Undo { before, to_ru: None });
+        Some(edit)
     }
 
     /// Меняет раскладку последнего слова, если она неверна.
@@ -510,7 +631,7 @@ impl Engine {
     }
 
     /// Исправляет только что законченное слово (и то, что от него зависит).
-    fn fix_word(&mut self, now: u32, cfg: &Config) -> Option<Edit> {
+    fn fix_word(&mut self, now: u32, done: bool, cfg: &Config) -> Option<Edit> {
         let before = self.buf.clone();
         let all = words(&self.buf);
         let &(a, b) = all.last()?;
@@ -521,19 +642,14 @@ impl Engine {
         if let Some(ru) = to_ru {
             self.switching = Some((ru, now));
         }
-        if cfg.capitals {
+        // после нашего "?" это решит punctuate
+        if cfg.capitals && (self.guess.is_none() || !cfg.commas) {
             for i in first.unwrap_or(all.len() - 1)..all.len() {
                 self.capitalize(&all, i, true);
             }
         }
-        if cfg.commas && self.buf[b - 1].ru {
-            let sent = self.sentence();
-            let toks: Vec<Tok> = sent.iter().map(|&(a, b)| tok(&self.buf[a..b])).collect();
-            let mut at = commas(&toks);
-            at.sort_unstable();
-            for i in at.into_iter().rev() {
-                self.buf.insert(sent[i].1, Ch::new(',', true));
-            }
+        if cfg.commas {
+            self.punctuate(done, cfg);
         }
         if self.buf == before {
             return None;
@@ -673,7 +789,7 @@ mod tests {
         assert!(f.ru);
         let mut f = Field::new(true);
         f.typed("hello my friend  ", false);
-        assert_eq!(f.text, "Hello my friend. ");
+        assert_eq!(f.text, "Hello, my friend. ");
         assert!(!f.ru);
     }
 
@@ -727,6 +843,85 @@ mod tests {
         // отмена касается только этого места
         f.typed("привет ", true);
         assert_eq!(f.text, "ghbdtn привет ");
+    }
+
+    fn pause(f: &mut Field) -> String {
+        let ed = f.e.idle(&f.cfg.clone());
+        f.apply(ed);
+        f.text.clone()
+    }
+
+    #[test]
+    fn question_mark_after_a_pause() {
+        let mut f = live(true);
+        f.keys("привет как дела");
+        assert_eq!(pause(&mut f), "Привет, как дела?");
+        // второй раз не ставит
+        assert_eq!(pause(&mut f), "Привет, как дела?");
+        // новая фраза
+        f.keys(" что делаешь ");
+        assert_eq!(f.text, "Привет, как дела? Что делаешь ");
+        // свой знак вместо нашего
+        for (key, want) in [("?", "Как дела?"), ("!", "Как дела!"), (",", "Как дела,")] {
+            let mut f = live(true);
+            f.keys("как дела");
+            assert_eq!(pause(&mut f), "Как дела?");
+            assert_eq!(f.keys(key).text, want);
+        }
+        // стёрли - больше не навязываем
+        let mut f = live(true);
+        f.keys("как дела");
+        pause(&mut f);
+        f.keys("\u{8}");
+        assert_eq!(pause(&mut f), "Как дела");
+        // после пробела знак встаёт перед ним
+        let mut f = live(true);
+        f.keys("как дела ");
+        assert_eq!(pause(&mut f), "Как дела? ");
+        // одно слово, утверждение, недописанное слово
+        for s in ["почему", "я думаю", "где мой телефо", "как дела у"] {
+            let mut f = live(true);
+            f.keys(s);
+            let got = pause(&mut f);
+            assert!(!got.contains('?'), "{got}");
+        }
+    }
+
+    #[test]
+    fn question_mark_goes_away_if_phrase_continues() {
+        let mut f = live(true);
+        f.keys("как дела");
+        pause(&mut f);
+        f.keys(" у ");
+        assert_eq!(f.text, "Как дела у ");
+        f.keys("тебя");
+        assert_eq!(pause(&mut f), "Как дела у тебя?");
+        let mut f = live(true);
+        f.keys("ты где");
+        pause(&mut f);
+        assert_eq!(f.keys("то").text, "Ты гдето");
+    }
+
+    #[test]
+    fn hyphens() {
+        let mut f = live(true);
+        f.keys("кто то звонил из за тебя ");
+        assert_eq!(f.text, "Кто-то звонил из-за тебя ");
+        let mut f = live(true);
+        f.keys("что нибудь по русски ");
+        assert_eq!(f.text, "Что-нибудь по-русски ");
+        let mut f = live(true);
+        f.keys("по моему мнению ");
+        assert_eq!(f.text, "По моему мнению ");
+    }
+
+    #[test]
+    fn erased_comma_stays_erased() {
+        let mut f = live(true);
+        f.keys("я думаю что ты ");
+        assert_eq!(f.text, "Я думаю, что ты ");
+        f.keys(&"\u{8}".repeat(9)).keys(" что ты прав ");
+        assert_eq!(f.text, "Я думаю что ты прав ");
     }
 
     #[test]
@@ -960,7 +1155,7 @@ mod tests {
         // "ща" - частое слово, поэтому само не меняется, а "of" узнаём по следующему
         let mut f = live(true);
         f.keys("ладно ща приду ");
-        assert_eq!(f.text, "Ладно ща приду ");
+        assert_eq!(f.text, "Ладно, ща приду ");
         for s in ["Of course ", "Two of them "] {
             let mut f = live(true);
             f.typed(s, false);

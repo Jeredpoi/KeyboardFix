@@ -6,6 +6,7 @@ pub mod engine;
 pub mod ipc;
 pub mod lang;
 pub mod layout;
+pub mod marks;
 pub mod punct;
 pub mod trainer;
 pub mod update;
