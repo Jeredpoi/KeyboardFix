@@ -14,6 +14,9 @@ fn main() {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
 
+    /// Нажатия и отпускания пробела и Enter, дошедшие до окна.
+    static SEEN: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
     unsafe fn pump(ms: u64) {
         let t = std::time::Instant::now();
         while t.elapsed().as_millis() < u128::from(ms) {
@@ -22,6 +25,9 @@ fn main() {
                 while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if m.message == WM_INPUTLANGCHANGEREQUEST {
                         println!("запрос раскладки: {:#x}", m.lParam as usize & 0xFFFF);
+                    }
+                    if matches!(m.message, WM_KEYDOWN | WM_KEYUP) && matches!(m.wParam as u16, VK_SPACE | VK_RETURN) {
+                        SEEN[usize::from(m.message == WM_KEYUP)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -110,8 +116,18 @@ fn main() {
             ("", "hello world  ", 20, "Hello world. "),
             ("Some text ", "ghbdtn ", 20, "Some text привет "),
             ("Done. ", "hello ", 20, "Done. Hello "),
-            ("", "ghbdtn \u{13}", 20, "ghbdtn "),
-            ("", "hello\nworld ", 20, "hello\r\nWorld "),
+            ("", "hello\nworld ", 20, "Hello\r\nWorld "),
+            // на лету: без пробела в конце
+            ("", "ghbdtn", 30, "Привет"),
+            ("", "ghbdtn? rfr ltkf", 0, "Привет, как дела"),
+            ("", "z gjitk ljvjq", 10, "Я пошел домой"),
+            ("Some text ", "ghbdtn", 30, "Some text привет"),
+            // после Enter щёлкнули в конец первой строки (\u{1}) - это уже не начало фразы
+            ("", "one two\n\u{1} three ", 20, "One two three \r\n"),
+            ("", "ofc it's 5 pm  ", 20, "Ofc it's 5 pm. "),
+            ("", "visit github.com now", 5, "Visit github.com now"),
+            // отмена - последней: отменённое слово больше не исправляется
+            ("", "ghbdtn \u{13}", 20, "Ghbdtn "),
         ];
         for (init, keys, gap, want) in cases {
             // Esc сбрасывает буфер программы
@@ -121,8 +137,24 @@ fn main() {
             ActivateKeyboardLayout(en, 0);
             SetWindowTextW(hwnd, wide(init).as_ptr());
             SendMessageW(hwnd, 0xB1, 1000, 1000);
+            let mut slowest = 0;
             for c in keys.chars() {
+                if c == '\u{1}' {
+                    let mut p = POINT { x: 400, y: 8 };
+                    windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
+                    SetCursorPos(p.x, p.y);
+                    let button = |flags| INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..zeroed() } },
+                    };
+                    let click = [button(MOUSEEVENTF_LEFTDOWN), button(MOUSEEVENTF_LEFTUP)];
+                    SendInput(2, click.as_ptr(), size_of::<INPUT>() as i32);
+                    pump(100);
+                    continue;
+                }
+                let t = std::time::Instant::now();
                 press(c);
+                slowest = slowest.max(t.elapsed().as_millis());
                 if gap > 0 {
                     pump(gap);
                 }
@@ -133,11 +165,12 @@ fn main() {
             let got = String::from_utf16_lossy(&buf[..n as usize]);
             let ok = got == want;
             failed += u32::from(!ok);
-            if has_ru && got == "Привет " {
+            if has_ru && got.starts_with("Привет") && gap > 0 {
                 let lang = GetKeyboardLayout(0) as usize & 0xFFFF;
                 println!("раскладка после исправления: {lang:#x}");
                 failed += u32::from(lang != 0x419);
             }
+            print!("[до {slowest} мс] ");
             println!(
                 "{} {init:?} + {keys:?} -> {got:?}{}",
                 if ok { "OK  " } else { "FAIL" },
@@ -145,6 +178,9 @@ fn main() {
             );
         }
     }
+    let [down, up] = SEEN.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+    println!("пробел и Enter: нажатий {down}, отпусканий {up}");
+    failed += u32::from(down != up);
     unsafe {
         use std::os::windows::io::AsRawHandle;
         let mut m: PROCESS_MEMORY_COUNTERS = zeroed();
@@ -164,5 +200,6 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
     let _ = app.kill();
+    let _ = app.wait();
     std::process::exit(failed as i32);
 }

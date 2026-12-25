@@ -7,12 +7,23 @@ use crate::layout::swap;
 
 struct Lang {
     dict: &'static [u8],
+    pre: &'static [u8],
     tri: &'static [u8],
     size: usize,
 }
 
-static EN: Lang = Lang { dict: include_bytes!("../data/en.dict"), tri: include_bytes!("../data/en.tri"), size: 27 };
-static RU: Lang = Lang { dict: include_bytes!("../data/ru.dict"), tri: include_bytes!("../data/ru.tri"), size: 33 };
+static EN: Lang = Lang {
+    dict: include_bytes!("../data/en.dict"),
+    pre: include_bytes!("../data/en.pre"),
+    tri: include_bytes!("../data/en.tri"),
+    size: 27,
+};
+static RU: Lang = Lang {
+    dict: include_bytes!("../data/ru.dict"),
+    pre: include_bytes!("../data/ru.pre"),
+    tri: include_bytes!("../data/ru.tri"),
+    size: 33,
+};
 
 fn lang(ru: bool) -> &'static Lang {
     if ru { &RU } else { &EN }
@@ -46,11 +57,26 @@ pub fn freq(word: &[char], ru: bool) -> u32 {
     if word.contains(&'-') {
         return word.split(|&c| c == '-').map(|p| if p.is_empty() { 0 } else { freq(p, ru) }).min().unwrap_or(0);
     }
+    // "it's", "don't", "we'll"
+    if !ru && let Some(i) = word.iter().position(|&c| c == '\'') {
+        let (head, tail) = (&word[..i], word[i + 1..].iter().flat_map(|c| c.to_lowercase()).collect::<String>());
+        let stem = if tail == "t" { head.strip_suffix(&['n']).unwrap_or(head) } else { head };
+        let known = ["s", "t", "m", "d", "ll", "re", "ve"].contains(&tail.as_str()) && !stem.is_empty();
+        return if known { freq(head, ru).max(freq(stem, ru)) } else { 0 };
+    }
     if !word.iter().all(|&c| is_letter(c, ru)) {
         return 0;
     }
+    find(lang(ru).dict, word)
+}
+
+/// Частотность начала слова (3-5 букв): 0 - так не начинается ни одно слово.
+fn prefix_freq(start: &[char], ru: bool) -> u32 {
+    find(lang(ru).pre, start)
+}
+
+fn find(dict: &[u8], word: &[char]) -> u32 {
     let key = hash(word) >> 4;
-    let dict = lang(ru).dict;
     let at = |i: usize| u32::from_le_bytes([dict[i * 4], dict[i * 4 + 1], dict[i * 4 + 2], dict[i * 4 + 3]]);
     let (mut lo, mut hi) = (0, dict.len() / 4);
     while lo < hi {
@@ -89,11 +115,36 @@ pub fn core(word: &[char], ru: bool) -> &[char] {
 }
 
 /// Частые русские сокращения, совпадающие с английскими словами.
-const KEEP_RU: [&str; 2] = ["вк", "руб"];
+const KEEP_RU: [&str; 3] = ["вк", "руб", "ща"];
 
 /// Знаки там, где в английском тексте их не бывает: "to`" - это "ещё".
 fn odd_shape(raw: &[char]) -> bool {
     raw.iter().any(|c| "`[]~{}".contains(*c)) || raw.len() > 2 && ";,.:<>".contains(raw[0])
+}
+
+/// То же по первым буквам, пока слово ещё набирают. Строже, чем для целого
+/// слова: в сомнительном случае решение подождёт пробела.
+pub fn wrong_start(raw: &[char], ru: bool, confirmed: bool) -> bool {
+    if !(3..=5).contains(&raw.len()) || raw[1..].iter().any(|c| c.is_uppercase()) {
+        return false;
+    }
+    // "еру" - это и "the", и начало "ерунды"
+    if raw.len() == 3 && raw.iter().flat_map(|c| c.to_lowercase()).eq("еру".chars()) {
+        return false;
+    }
+    let conv: Vec<char> = raw.iter().map(|&c| swap(c, ru)).collect();
+    if !conv.iter().all(|&c| is_letter(c, !ru)) {
+        return false;
+    }
+    let orig = core(raw, ru);
+    let known = if orig.len() == raw.len() {
+        prefix_freq(raw, ru)
+    } else if freq(orig, ru) > 0 && !odd_shape(raw) {
+        return false; // "it.", "so," - слово со знаком
+    } else {
+        0
+    };
+    prefix_freq(conv.as_slice(), !ru) >= (known + 6).max(9) + if confirmed { 2 } else { 0 }
 }
 
 /// Набрано ли слово не в той раскладке. `confirmed` - предыдущее слово
@@ -103,8 +154,15 @@ pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
         return false;
     }
     let conv: Vec<char> = raw.iter().map(|&c| swap(c, ru)).collect();
+    let edges = |c: &&char| !is_letter(**c, !ru);
+    let (lead, tail) = (conv.iter().take_while(edges).count(), conv.iter().rev().take_while(edges));
+    // "юхин" -> ".[by": так английские слова не начинаются и не кончаются
+    let odd_edge = ru && (lead > 1 || lead == 1 && conv.len() < 5 || tail.into_iter().any(|&c| c == '['));
     let (orig, conv) = (core(raw, ru), core(&conv, !ru));
-    if conv.len() < 2 || !conv.iter().all(|&c| is_letter(c, !ru) || c == '-') {
+    if odd_edge {
+        return false;
+    }
+    if conv.len() < 2 || !conv.iter().all(|&c| is_letter(c, !ru) || c == '-' || ru && c == '\'') {
         return false;
     }
     // camelCase, iPhone и подобное не трогаем
@@ -116,7 +174,14 @@ pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
     let (fo, fc) = (freq(orig, ru), freq(conv, !ru));
     if fc > 0 {
         // короткие слова легко совпадают с аббревиатурами - требуем частотности
-        if conv.len() <= 3 && fc < 8 {
+        // (">kz" - точно не английское, "eue" - нет такого слова)
+        let least = match conv.len() {
+            3 if !ru && raw.len() == 3 && odd_shape(raw) => 1,
+            3 if !ru && fo == 0 && !confirmed => 6,
+            0..=3 => 8,
+            _ => 1,
+        };
+        if fc < least {
             return false;
         }
         if ru && KEEP_RU.contains(&orig.iter().collect::<String>().to_lowercase().as_str()) {
@@ -133,6 +198,7 @@ pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
     }
     let plain = |w: &[char], ru| w.iter().all(|&c| is_letter(c, ru));
     fo == 0
+        && !orig.is_empty()
         && !confirmed
         && conv.len() >= 5
         && upper < 2
@@ -155,7 +221,8 @@ mod tests {
         for w in ["ghbdtn", "yt", "rfr", "to`", "dct", ";len", "[jhjij", "k.,jq", "xnj-nj", "ghbdtn?"] {
             assert!(wrong(w, false), "{w}");
         }
-        for w in ["руддщ", "еру", "цщкв", "црфе", "зкщпкфь"] {
+        for w in ["руддщ", "еру", "цщкв", "црфе", "зкщпкфь", "шеэы", "вщтэе", "цуэдд", "Шэь"]
+        {
             assert!(wrong(w, true), "{w}");
         }
     }
@@ -165,7 +232,10 @@ mod tests {
         for w in ["hello", "the", "vk.com", "[ok]", "npm", "myVar", "rust", "github", "a1b2", "C:\\dir", "wasd"] {
             assert!(!wrong(w, false), "{w}");
         }
-        for w in ["привет", "вк", "шею", "что-то", "ещё", "руб", "спб", "ахах"] {
+        // одни знаки, которые в другой раскладке - буквы: раньше здесь была паника
+        assert!(!wrong(";',.[]", false));
+        for w in ["привет", "вк", "шею", "что-то", "ещё", "руб", "спб", "ахах", "поэт", "поэма", "дуэт", "каноэ", "юхин", "ща"]
+        {
             assert!(!wrong(w, true), "{w}");
         }
     }

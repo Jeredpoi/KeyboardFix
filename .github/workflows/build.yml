@@ -1,23 +1,110 @@
 name: build
-on: [push, workflow_dispatch]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  # 0.2 берётся из Cargo.toml, последнее число - номер сборки
+  RUSTFLAGS: -C target-feature=+crt-static
 jobs:
-  windows:
+  build:
     runs-on: windows-latest
     timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked
-      - run: cargo build --release --locked --example e2e --bin keyboardfix
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
+      - id: version
+        name: Номер версии
+        shell: bash
+        run: |
+          base=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\..*/\1/p' Cargo.toml | head -1)
+          version="$base.${{ github.run_number }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "KEYBOARDFIX_VERSION=$version" >> "$GITHUB_ENV"
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked --bin keyboardfix --examples
       - name: Проверка в настоящем поле ввода
         run: |
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
           ./target/release/examples/e2e.exe ./target/release/keyboardfix.exe
           exit $LASTEXITCODE
+      - name: Снимок окна
+        continue-on-error: true
+        run: |
+          $exe = "$PWD/target/release/keyboardfix.exe"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          foreach ($page in 0, 1, 2) {
+            $p = Start-Process $exe "--ui $page --config $env:TEMP\shot.ini" -PassThru
+            Start-Sleep 4
+            $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object Drawing.Bitmap $b.Width, $b.Height
+            [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+            $i.Save("$PWD/shot-$page.png")
+            Stop-Process $p
+            Start-Sleep 1
+          }
+      - name: Файлы релиза
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/keyboardfix.exe dist/KeyboardFix.exe
+          echo "${{ steps.version.outputs.version }} $(sha256sum dist/KeyboardFix.exe | cut -d' ' -f1)" > dist/version.txt
+          cat dist/version.txt
+          (cd dist && 7z a KeyboardFix.zip KeyboardFix.exe > /dev/null)
+          cp target/release/examples/update.exe update-check.exe
       - uses: actions/upload-artifact@v4
         with:
           name: KeyboardFix
-          path: target/release/keyboardfix.exe
+          path: dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: проверка
+          path: |
+            shot-*.png
+            update-check.exe
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: KeyboardFix
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: |
+          printf '%s\n' \
+            'Скачайте **KeyboardFix.exe** и запустите, установка не нужна. Если браузер не отдаёт exe, возьмите KeyboardFix.zip.' \
+            '' \
+            'Windows может предупредить о неизвестном издателе: «Подробнее», затем «Выполнить в любом случае».' > notes.md
+          gh release create "$TAG" dist/KeyboardFix.exe dist/KeyboardFix.zip dist/version.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "KeyboardFix ${TAG#v}" --notes-file notes.md --latest
+
+  updater:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: проверка
+      - name: Программа обновляется с этого релиза
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          Set-Content old.exe 'old version'
+          ./update-check.exe old.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $p = Start-Process ./old.exe "--updated --config $env:TEMP\u.ini" -PassThru
+          Start-Sleep 5
+          if ($p.HasExited) { throw 'новая версия не запустилась' }

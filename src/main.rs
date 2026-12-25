@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod ui;
+#[cfg(windows)]
 mod win;
 
 fn main() {

@@ -28,9 +28,22 @@ pub fn from_scan(scan: u32, shift: bool, caps: bool, ru: bool) -> Option<char> {
     if upper { table.chars().nth(i + KEYS) } else { Some(low) }
 }
 
+/// Обычное ли расположение букв: в Dvorak, AZERTY и прочих клавиша `vk` стоит не там.
+pub fn is_standard(scan: u32, vk: u16) -> bool {
+    from_scan(scan, true, false, false).is_none_or(|c| !c.is_alphabetic() || c as u32 == u32::from(vk))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_layouts() {
+        assert!(is_standard(0x10, b'Q'.into()));
+        assert!(is_standard(0x33, 0xBC));
+        assert!(!is_standard(0x10, 0xDE)); // Dvorak: ' на месте q
+        assert!(!is_standard(0x10, b'A'.into())); // AZERTY
+    }
 
     #[test]
     fn tables_align() {
