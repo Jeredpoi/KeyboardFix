@@ -57,6 +57,13 @@ pub fn freq(word: &[char], ru: bool) -> u32 {
     if word.contains(&'-') {
         return word.split(|&c| c == '-').map(|p| if p.is_empty() { 0 } else { freq(p, ru) }).min().unwrap_or(0);
     }
+    // "it's", "don't", "we'll"
+    if !ru && let Some(i) = word.iter().position(|&c| c == '\'') {
+        let (head, tail) = (&word[..i], word[i + 1..].iter().flat_map(|c| c.to_lowercase()).collect::<String>());
+        let stem = if tail == "t" { head.strip_suffix(&['n']).unwrap_or(head) } else { head };
+        let known = ["s", "t", "m", "d", "ll", "re", "ve"].contains(&tail.as_str()) && !stem.is_empty();
+        return if known { freq(head, ru).max(freq(stem, ru)) } else { 0 };
+    }
     if !word.iter().all(|&c| is_letter(c, ru)) {
         return 0;
     }
@@ -108,7 +115,7 @@ pub fn core(word: &[char], ru: bool) -> &[char] {
 }
 
 /// Частые русские сокращения, совпадающие с английскими словами.
-const KEEP_RU: [&str; 2] = ["вк", "руб"];
+const KEEP_RU: [&str; 3] = ["вк", "руб", "ща"];
 
 /// Знаки там, где в английском тексте их не бывает: "to`" - это "ещё".
 fn odd_shape(raw: &[char]) -> bool {
@@ -147,8 +154,15 @@ pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
         return false;
     }
     let conv: Vec<char> = raw.iter().map(|&c| swap(c, ru)).collect();
+    let edges = |c: &&char| !is_letter(**c, !ru);
+    let (lead, tail) = (conv.iter().take_while(edges).count(), conv.iter().rev().take_while(edges));
+    // "юхин" -> ".[by": так английские слова не начинаются и не кончаются
+    let odd_edge = ru && (lead > 1 || lead == 1 && conv.len() < 5 || tail.into_iter().any(|&c| c == '['));
     let (orig, conv) = (core(raw, ru), core(&conv, !ru));
-    if conv.len() < 2 || !conv.iter().all(|&c| is_letter(c, !ru) || c == '-') {
+    if odd_edge {
+        return false;
+    }
+    if conv.len() < 2 || !conv.iter().all(|&c| is_letter(c, !ru) || c == '-' || ru && c == '\'') {
         return false;
     }
     // camelCase, iPhone и подобное не трогаем
@@ -160,7 +174,14 @@ pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
     let (fo, fc) = (freq(orig, ru), freq(conv, !ru));
     if fc > 0 {
         // короткие слова легко совпадают с аббревиатурами - требуем частотности
-        if conv.len() <= 3 && fc < 8 {
+        // (">kz" - точно не английское, "eue" - нет такого слова)
+        let least = match conv.len() {
+            3 if !ru && raw.len() == 3 && odd_shape(raw) => 1,
+            3 if !ru && fo == 0 && !confirmed => 6,
+            0..=3 => 8,
+            _ => 1,
+        };
+        if fc < least {
             return false;
         }
         if ru && KEEP_RU.contains(&orig.iter().collect::<String>().to_lowercase().as_str()) {
@@ -177,6 +198,7 @@ pub fn wrong_layout(raw: &[char], ru: bool, confirmed: bool) -> bool {
     }
     let plain = |w: &[char], ru| w.iter().all(|&c| is_letter(c, ru));
     fo == 0
+        && !orig.is_empty()
         && !confirmed
         && conv.len() >= 5
         && upper < 2
@@ -199,7 +221,8 @@ mod tests {
         for w in ["ghbdtn", "yt", "rfr", "to`", "dct", ";len", "[jhjij", "k.,jq", "xnj-nj", "ghbdtn?"] {
             assert!(wrong(w, false), "{w}");
         }
-        for w in ["руддщ", "еру", "цщкв", "црфе", "зкщпкфь"] {
+        for w in ["руддщ", "еру", "цщкв", "црфе", "зкщпкфь", "шеэы", "вщтэе", "цуэдд", "Шэь"]
+        {
             assert!(wrong(w, true), "{w}");
         }
     }
@@ -209,7 +232,10 @@ mod tests {
         for w in ["hello", "the", "vk.com", "[ok]", "npm", "myVar", "rust", "github", "a1b2", "C:\\dir", "wasd"] {
             assert!(!wrong(w, false), "{w}");
         }
-        for w in ["привет", "вк", "шею", "что-то", "ещё", "руб", "спб", "ахах"] {
+        // одни знаки, которые в другой раскладке - буквы: раньше здесь была паника
+        assert!(!wrong(";',.[]", false));
+        for w in ["привет", "вк", "шею", "что-то", "ещё", "руб", "спб", "ахах", "поэт", "поэма", "дуэт", "каноэ", "юхин", "ща"]
+        {
             assert!(!wrong(w, true), "{w}");
         }
     }

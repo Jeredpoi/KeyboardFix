@@ -59,7 +59,9 @@ const MAX: usize = 400;
 const DOUBLE_SPACE_MS: u32 = 500;
 /// Сколько ждать, пока окно переключит раскладку по нашей просьбе.
 const SWITCH_MS: u32 = 1500;
-const ABBR: &str = "т.д т.п т.е т.к т г ул д руб стр тыс млн млрд им др пр напр см mr mrs ms dr vs etc e.g i.e";
+const ABBR: &str = "т.д т.п т.е т.к т.н т.о т г ул д кв корп обл пер просп пл тел доб руб коп шт экз стр рис табл гл тыс млн млрд \
+    им др пр напр см англ рус лат нем франц проф акад гр соц ред изд прим мин макс сек ч прибл mr mrs ms dr prof sr jr st vs etc \
+    e.g i.e inc ltd approx dept vol fig";
 
 pub struct Engine {
     buf: Vec<Ch>,
@@ -136,8 +138,25 @@ fn layout_of(w: &[Ch]) -> Option<bool> {
 
 fn flip(w: &mut [Ch]) {
     for c in w {
-        *c = Ch { c: swap(c.c, c.ru), ru: !c.ru, ..*c };
+        // клавишу нажали без Shift: "Ю" от нас - это "ю", то есть точка
+        let s = if c.auto_cap { upper(swap(lower(c.c), c.ru)) } else { swap(c.c, c.ru) };
+        *c = Ch { c: s, ru: !c.ru, ..*c };
     }
+}
+
+/// Убирает заглавные, которые поставили мы.
+fn uncap(w: &mut [Ch]) {
+    for c in w.iter_mut().filter(|c| c.auto_cap) {
+        (c.c, c.auto_cap) = (lower(c.c), false);
+    }
+}
+
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+fn upper(c: char) -> char {
+    c.to_uppercase().next().unwrap_or(c)
 }
 
 fn tok(w: &[Ch]) -> Tok {
@@ -183,9 +202,25 @@ impl Engine {
         self.switching = None;
     }
 
-    /// Есть ли что сбрасывать кликом мыши.
+    /// Набранного нет.
     pub fn is_idle(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    /// Изменит ли что-нибудь клик мыши, после которого контекст станет `ctx`.
+    pub fn cares_about_click(&self, ctx: Ctx) -> bool {
+        !self.buf.is_empty() || self.ctx != ctx
+    }
+
+    /// Не даёт буферу расти бесконечно.
+    fn trim(&mut self) {
+        if self.buf.len() >= MAX {
+            self.buf.drain(..MAX / 2);
+            self.ctx = Ctx::Mid;
+            self.fixed = None;
+            self.hold = None;
+            self.keep_lower = None;
+        }
     }
 
     /// Нужно ли уточнить контекст у текстового поля.
@@ -217,14 +252,7 @@ impl Engine {
         self.undo = None;
         self.last_space = None;
         self.erasing = false;
-        if self.buf.len() >= MAX {
-            let cut = MAX / 2;
-            self.buf.drain(..cut);
-            self.ctx = Ctx::Mid;
-            self.fixed = None;
-            self.hold = None;
-            self.keep_lower = None;
-        }
+        self.trim();
         let before = self.buf.clone();
         self.buf.push(Ch { held, ..Ch::new(c, ru) });
         let raw = self.buf.clone();
@@ -273,12 +301,13 @@ impl Engine {
         self.undo = None;
         let erasing = std::mem::replace(&mut self.erasing, true);
         match self.buf.pop() {
-            None => self.reset(Ctx::Unknown, false),
+            // поле то же самое: если оно было для текста, таким и осталось
+            None => self.reset(Ctx::Unknown, self.trusted),
             Some(c) => {
                 let n = self.buf.len();
                 if c.auto_cap && !erasing {
                     // стёрли именно заглавную, а не слово целиком
-                    self.keep_lower = c.c.to_lowercase().next().map(|l| (n, l));
+                    self.keep_lower = Some((n, lower(c.c)));
                 }
                 self.hold = self.hold.filter(|&h| n > h);
                 if let Some(f) = &mut self.fixed {
@@ -313,6 +342,7 @@ impl Engine {
     /// Пробел. `Some` - вместо него надо выполнить правку и затем послать пробел.
     pub fn space(&mut self, now: u32, held: bool, cfg: &Config) -> Option<Edit> {
         let prev = self.last_space.take();
+        self.trim();
         self.undo = None;
         self.erasing = false;
         if cfg.double_space && !held && prev.is_some_and(|t| now.wrapping_sub(t) < DOUBLE_SPACE_MS) {
@@ -438,20 +468,29 @@ impl Engine {
             return None;
         }
         flip(&mut self.buf[a..b]);
-        // Короткие слова перед ним, по которым нельзя было решить сразу: "z gjitk".
+        // Короткие слова перед ним, по которым нельзя было решить сразу: "z gjitk", "cgc? gjrf".
         while first > 0 {
             let (pa, pb) = all[first - 1];
-            if pb - pa > 2 || layout_of(&self.buf[pa..pb]) != Some(layout) {
+            if layout_of(&self.buf[pa..pb]) != Some(layout) {
                 break;
             }
             let w = chars(&self.buf[pa..pb]);
             let conv: Vec<char> = w.iter().map(|&c| swap(c, layout)).collect();
-            if self.is_ignored(&w) || freq(&conv, !layout) <= freq(&w, layout).max(8) {
+            let c = core(&conv, !layout);
+            let least = match (c.len(), freq(core(&w, layout), layout)) {
+                (1..=3, 0) => 5,
+                (1..=2, f) => f.max(8) + 1,
+                (3, f @ ..6) => f + 1,
+                _ => break,
+            };
+            if self.is_ignored(&w) || freq(c, !layout) < least {
                 break;
             }
             flip(&mut self.buf[pa..pb]);
             first -= 1;
         }
+        // "Kjk? 'nj" - это "лол, это": где начало фразы, теперь решается заново
+        uncap(&mut self.buf[all[first].0..b]);
         self.fixed = Some(Fixed { raw, ru: layout, start: a, erased: false });
         Some(first)
     }
@@ -499,8 +538,7 @@ impl Engine {
             && (c.len() > 1 || !complete || freq(c, ru) > 0);
         if self.buf[a].auto_cap && complete && !wordlike {
             // по первой букве было не видно, что это "vk.com"
-            self.buf[a].c = w[0].to_lowercase().next().unwrap_or(w[0]);
-            self.buf[a].auto_cap = false;
+            uncap(&mut self.buf[a..=a]);
             return;
         }
         if !w[0].is_lowercase() || self.keep_lower == Some((a, w[0])) {
@@ -512,7 +550,7 @@ impl Engine {
         };
         let i_am = complete && !ru && matches!(w.iter().collect::<String>().as_str(), "i" | "i'm" | "i'll" | "i've" | "i'd");
         if start && wordlike || i_am {
-            self.buf[a].c = w[0].to_uppercase().next().unwrap_or(w[0]);
+            self.buf[a].c = upper(w[0]);
             self.buf[a].auto_cap = true;
         }
     }
@@ -533,33 +571,36 @@ fn diff(old: &[Ch], new: &[Ch], to_ru: Option<bool>) -> Edit {
 }
 
 #[cfg(test)]
+mod sim;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Поле ввода: применяет правки так же, как это сделает Windows.
-    struct Field {
-        e: Engine,
-        cfg: Config,
-        text: String,
-        ru: bool,
-        now: u32,
-        messenger: bool,
+    pub(super) struct Field {
+        pub e: Engine,
+        pub cfg: Config,
+        pub text: String,
+        pub ru: bool,
+        pub now: u32,
+        pub messenger: bool,
         /// Окно не успевает переключить раскладку.
-        stuck: bool,
+        pub stuck: bool,
     }
 
     impl Field {
-        fn new(ru: bool) -> Self {
+        pub fn new(ru: bool) -> Self {
             let mut e = Engine::default();
             e.reset(Ctx::Start, false);
             Self { e, cfg: Config::default(), text: String::new(), ru, now: 0, messenger: false, stuck: false }
         }
         /// Пользователь сам нажал Alt+Shift.
-        fn switch(&mut self, ru: bool) {
+        pub fn switch(&mut self, ru: bool) {
             self.e.layout_may_change();
             self.ru = ru;
         }
-        fn apply(&mut self, edit: Option<Edit>) {
+        pub fn apply(&mut self, edit: Option<Edit>) {
             if let Some(ed) = edit {
                 for _ in 0..ed.back {
                     self.text.pop().expect("стёрли лишнее");
@@ -571,7 +612,7 @@ mod tests {
             }
         }
         /// Набор клавиш, заданных символами текущей раскладки.
-        fn keys(&mut self, s: &str) -> &mut Self {
+        pub fn keys(&mut self, s: &str) -> &mut Self {
             for c in s.chars() {
                 self.now += 100;
                 match c {
@@ -601,7 +642,7 @@ mod tests {
             self
         }
         /// Набор фразы физическими клавишами: пользователь думает, что раскладка `want_ru`.
-        fn typed(&mut self, s: &str, want_ru: bool) -> &mut Self {
+        pub fn typed(&mut self, s: &str, want_ru: bool) -> &mut Self {
             for c in s.chars() {
                 let c = if self.ru == want_ru { c } else { swap(c, want_ru) };
                 self.keys(&c.to_string());
@@ -851,11 +892,69 @@ mod tests {
     }
 
     #[test]
+    fn our_capital_does_not_change_the_key() {
+        // "ю" в начале фразы мы сделали "Ю", но нажата была точка, а не ">"
+        let mut f = live(true);
+        f.keys("ю");
+        assert_eq!(f.text, "Ю");
+        f.e.undo = None;
+        let ed = f.e.convert(f.now);
+        f.apply(ed);
+        assert_eq!(f.text, ".");
+    }
+
+    #[test]
+    fn sentence_start_is_recomputed_after_fix() {
+        // "?" оказался запятой - заглавная после него не нужна
+        let mut f = live(false);
+        f.typed("спс, дошло ", true);
+        assert_eq!(f.text, "Спс, дошло ");
+    }
+
+    #[test]
+    fn of_and_its_russian_twin() {
+        // "ща" - частое слово, поэтому само не меняется, а "of" узнаём по следующему
+        let mut f = live(true);
+        f.keys("ладно ща приду ");
+        assert_eq!(f.text, "Ладно ща приду ");
+        for s in ["Of course ", "Two of them "] {
+            let mut f = live(true);
+            f.typed(s, false);
+            assert_eq!(f.text, s);
+        }
+    }
+
+    #[test]
+    fn contractions_in_wrong_layout() {
+        let mut f = live(true);
+        f.typed("i don't think it's true ", false);
+        assert_eq!(f.text, "I don't think it's true ");
+    }
+
+    #[test]
+    fn click_matters_after_enter() {
+        let mut f = Field::new(true);
+        f.keys("два слова\n");
+        assert!(f.e.is_idle() && f.e.cares_about_click(Ctx::Unknown));
+        f.e.reset(Ctx::Unknown, false);
+        assert!(!f.e.cares_about_click(Ctx::Unknown));
+    }
+
+    #[test]
+    fn erasing_old_text_keeps_the_field_trusted() {
+        let mut f = live(false);
+        f.keys("\u{8}").typed("при", true);
+        assert_eq!(f.text, "при");
+    }
+
+    #[test]
     fn long_text_keeps_buffer_bounded() {
         let mut f = Field::new(true);
         for _ in 0..200 {
             f.keys("слово дело ");
         }
+        assert!(f.e.buf.len() <= MAX + 1);
+        f.keys(&" ".repeat(MAX * 2));
         assert!(f.e.buf.len() <= MAX + 1);
     }
 }

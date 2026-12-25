@@ -87,6 +87,7 @@ fn menu(hwnd: HWND) {
         GetCursorPos(&mut p);
         SetForegroundWindow(hwnd);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, null()) as usize;
+        PostMessageW(hwnd, WM_NULL, 0, 0); // иначе следующее меню может сразу закрыться
         DestroyMenu(m);
         command(hwnd, id, exe);
     }
