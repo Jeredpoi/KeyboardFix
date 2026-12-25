@@ -1,7 +1,7 @@
 //! Движок: получает нажатия, возвращает правку текста перед курсором.
 
 use crate::config::Config;
-use crate::lang::{core, freq, hash, is_letter, wrong_layout};
+use crate::lang::{core, freq, is_letter, wrong_layout, wrong_start};
 use crate::layout::swap;
 use crate::punct::{Tok, commas, end_mark};
 
@@ -22,6 +22,14 @@ struct Ch {
     ru: bool,
     /// Автоповтор: удержание клавиши (игры, "дааа") - слово не трогаем.
     held: bool,
+    /// Заглавной её сделали мы.
+    auto_cap: bool,
+}
+
+impl Ch {
+    fn new(c: char, ru: bool) -> Self {
+        Self { c, ru, held: false, auto_cap: false }
+    }
 }
 
 /// Правка: стереть `back` символов, напечатать `text`, сменить раскладку.
@@ -32,24 +40,45 @@ pub struct Edit {
     pub to_ru: Option<bool>,
 }
 
+/// Как выглядел бы текст без последней правки.
 struct Undo {
     before: Vec<Ch>,
-    word: u32,
     to_ru: Option<bool>,
+}
+
+/// Последнее исправленное по раскладке слово. Если его стёрли и набрали
+/// заново в прежней раскладке - исправление было не нужно.
+struct Fixed {
+    raw: Vec<char>,
+    ru: bool,
+    start: usize,
+    erased: bool,
 }
 
 const MAX: usize = 400;
 const DOUBLE_SPACE_MS: u32 = 500;
+/// Сколько ждать, пока окно переключит раскладку по нашей просьбе.
+const SWITCH_MS: u32 = 1500;
 const ABBR: &str = "т.д т.п т.е т.к т г ул д руб стр тыс млн млрд им др пр напр см mr mrs ms dr vs etc e.g i.e";
 
 pub struct Engine {
     buf: Vec<Ch>,
     ctx: Ctx,
+    /// Точно поле для текста, а не пароль: можно править первое же слово на лету.
+    trusted: bool,
     undo: Option<Undo>,
-    ignored: Vec<u32>,
-    /// Исправленное слово, которое сейчас стирают: (хеш, начало в буфере).
-    erasing: Option<(u32, usize)>,
+    fixed: Option<Fixed>,
+    ignored: Vec<Vec<char>>,
+    /// Начало слова, исправление которого отменили, не дописав.
+    hold: Option<usize>,
+    /// Окно переключает раскладку не мгновенно: до этого момента буквы,
+    /// пришедшие в старой, переводим сами.
+    switching: Option<(bool, u32)>,
+    /// Нашу заглавную стёрли: (место, буква). Та же буква там останется строчной.
+    keep_lower: Option<(usize, char)>,
     last_space: Option<u32>,
+    /// Предыдущая клавиша - Backspace.
+    erasing: bool,
     /// Меняется при каждом сбросе: отсекает опоздавшие ответы от окон.
     pub generation: u32,
 }
@@ -59,10 +88,15 @@ impl Default for Engine {
         Self {
             buf: Vec::new(),
             ctx: Ctx::Unknown,
+            trusted: false,
             undo: None,
+            fixed: None,
             ignored: Vec::new(),
-            erasing: None,
+            hold: None,
+            switching: None,
+            keep_lower: None,
             last_space: None,
+            erasing: false,
             generation: 0,
         }
     }
@@ -102,7 +136,7 @@ fn layout_of(w: &[Ch]) -> Option<bool> {
 
 fn flip(w: &mut [Ch]) {
     for c in w {
-        *c = Ch { c: swap(c.c, c.ru), ru: !c.ru, held: c.held };
+        *c = Ch { c: swap(c.c, c.ru), ru: !c.ru, ..*c };
     }
 }
 
@@ -130,13 +164,23 @@ fn ends_sentence(w: &[Ch]) -> bool {
 }
 
 impl Engine {
-    pub fn reset(&mut self, ctx: Ctx) {
+    /// Курсор переместился. `trusted` - известно, что это поле для текста.
+    pub fn reset(&mut self, ctx: Ctx, trusted: bool) {
         self.buf.clear();
         self.ctx = ctx;
+        self.trusted = trusted;
         self.undo = None;
-        self.erasing = None;
+        self.fixed = None;
+        self.hold = None;
+        self.switching = None;
+        self.keep_lower = None;
         self.last_space = None;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Нажат Ctrl/Alt/Win - возможно, раскладку сейчас сменят вручную.
+    pub fn layout_may_change(&mut self) {
+        self.switching = None;
     }
 
     /// Есть ли что сбрасывать кликом мыши.
@@ -150,15 +194,16 @@ impl Engine {
     }
 
     /// Текст строки до курсора, полученный от поля ввода (может уже
-    /// содержать то, что лежит в буфере).
+    /// содержать то, что лежит в буфере). Поле - точно не для пароля.
     pub fn set_context(&mut self, generation: u32, before: &str, at_start: bool) {
         if generation != self.generation || self.ctx != Ctx::Unknown {
             return;
         }
+        self.trusted = true;
         let typed: String = self.buf.iter().map(|c| c.c).collect();
         let cut = typed.char_indices().map(|(i, c)| i + c.len_utf8()).rev().find(|&i| before.ends_with(&typed[..i])).unwrap_or(0);
         let before = &before[..before.len() - cut];
-        let text: Vec<Ch> = before.trim_end().chars().map(|c| Ch { c, ru: false, held: false }).collect();
+        let text: Vec<Ch> = before.trim_end().chars().map(|c| Ch::new(c, false)).collect();
         self.ctx = if text.is_empty() {
             if at_start { Ctx::Start } else { Ctx::Unknown }
         } else {
@@ -167,57 +212,122 @@ impl Engine {
         };
     }
 
-    pub fn char(&mut self, c: char, ru: bool, held: bool) {
+    /// Буква или знак. `Some` - вместо клавиши надо выполнить правку: в ней уже есть этот символ.
+    pub fn char(&mut self, c: char, ru: bool, held: bool, now: u32, cfg: &Config) -> Option<Edit> {
         self.undo = None;
-        self.erasing = None;
         self.last_space = None;
+        self.erasing = false;
         if self.buf.len() >= MAX {
-            self.buf.drain(..MAX / 2);
+            let cut = MAX / 2;
+            self.buf.drain(..cut);
             self.ctx = Ctx::Mid;
+            self.fixed = None;
+            self.hold = None;
+            self.keep_lower = None;
         }
-        self.buf.push(Ch { c, ru, held });
+        let before = self.buf.clone();
+        self.buf.push(Ch { held, ..Ch::new(c, ru) });
+        let raw = self.buf.clone();
+
+        // Раскладка ещё не успела переключиться - переводим сами.
+        if let Some((want, since)) = self.switching {
+            if ru == want || now.wrapping_sub(since) > SWITCH_MS {
+                self.switching = None;
+            } else {
+                flip(&mut self.buf[before.len()..]);
+            }
+        }
+        // перевод запоздавших букв - не исправление, отменять его нечего
+        let settled = self.buf.clone();
+        let all = words(&self.buf);
+        let &(a, b) = all.last()?;
+        if self.fixed.as_ref().is_some_and(|f| f.start < a) {
+            self.fixed = None;
+        }
+        let mut to_ru = None;
+        // Первое слово в незнакомом поле может быть паролем - оно ждёт пробела.
+        if cfg.live && (self.trusted || all.len() > 1) {
+            let first = if cfg.layout { self.fix_layout(&all, false) } else { None };
+            to_ru = first.map(|_| self.buf[a].ru);
+            if cfg.capitals && b - a <= 5 {
+                for i in first.unwrap_or(all.len() - 1)..all.len() {
+                    self.capitalize(&all, i, false);
+                }
+            }
+        }
+        if self.buf == raw {
+            return None;
+        }
+        let edit = diff(&before, &self.buf, to_ru);
+        if let Some(ru) = to_ru {
+            self.switching = Some((ru, now));
+        }
+        if self.buf != settled {
+            self.undo = Some(Undo { before: settled, to_ru });
+        }
+        Some(edit)
     }
 
     pub fn backspace(&mut self) {
         self.last_space = None;
-        if let Some(u) = self.undo.take().filter(|u| u.to_ru.is_some()) {
-            self.erasing = words(&self.buf).last().map(|w| (u.word, w.0));
-        }
-        if self.buf.pop().is_none() {
-            self.reset(Ctx::Unknown);
-        }
-        // Стёр исправленное слово целиком - значит, исправление было не нужно.
-        if let Some((word, start)) = self.erasing
-            && self.buf.len() <= start
-        {
-            self.erasing = None;
-            self.ignore(word);
+        self.undo = None;
+        let erasing = std::mem::replace(&mut self.erasing, true);
+        match self.buf.pop() {
+            None => self.reset(Ctx::Unknown, false),
+            Some(c) => {
+                let n = self.buf.len();
+                if c.auto_cap && !erasing {
+                    // стёрли именно заглавную, а не слово целиком
+                    self.keep_lower = c.c.to_lowercase().next().map(|l| (n, l));
+                }
+                self.hold = self.hold.filter(|&h| n > h);
+                if let Some(f) = &mut self.fixed {
+                    f.erased |= n <= f.start;
+                }
+            }
         }
     }
 
-    fn ignore(&mut self, word: u32) {
+    fn ignore(&mut self, word: Vec<char>) {
         if self.ignored.len() >= 64 {
             self.ignored.remove(0);
         }
-        self.ignored.push(word);
+        self.ignored.push(word.into_iter().flat_map(char::to_lowercase).collect());
+    }
+
+    fn is_ignored(&self, word: &[char]) -> bool {
+        let w: Vec<char> = word.iter().flat_map(|c| c.to_lowercase()).collect();
+        self.ignored.contains(&w)
+    }
+
+    /// Последнее слово больше не исправлять.
+    fn reject_last(&mut self) {
+        let Some(&(a, b)) = words(&self.buf).last() else { return };
+        if b == self.buf.len() {
+            self.hold = Some(a);
+        } else {
+            self.ignore(chars(&self.buf[a..b]));
+        }
     }
 
     /// Пробел. `Some` - вместо него надо выполнить правку и затем послать пробел.
     pub fn space(&mut self, now: u32, held: bool, cfg: &Config) -> Option<Edit> {
         let prev = self.last_space.take();
+        self.undo = None;
+        self.erasing = false;
         if cfg.double_space && !held && prev.is_some_and(|t| now.wrapping_sub(t) < DOUBLE_SPACE_MS) {
             let n = self.buf.len();
             if n >= 2 && is_space(&self.buf[n - 1]) && self.buf[n - 2].c.is_alphanumeric() {
                 let before = self.buf.clone();
                 let (mark, ru) = (self.mark(), self.buf[n - 2].ru);
                 self.buf.pop();
-                self.buf.push(Ch { c: mark, ru, held: false });
-                return self.finish(before, 0, None);
+                self.buf.push(Ch::new(mark, ru));
+                return self.finish(before, None);
             }
         }
-        let edit = if self.buf.last().is_some_and(|c| !is_space(c)) { self.fix_word(cfg) } else { None };
+        let edit = if self.buf.last().is_some_and(|c| !is_space(c)) { self.fix_word(now, cfg) } else { None };
         if edit.is_none() {
-            self.buf.push(Ch { c: ' ', ru: false, held });
+            self.buf.push(Ch { held, ..Ch::new(' ', false) });
         }
         if !held {
             self.last_space = Some(now);
@@ -226,13 +336,13 @@ impl Engine {
     }
 
     /// Enter. `messenger` - точно поле сообщения, а не пароль или поиск.
-    pub fn enter(&mut self, shift: bool, messenger: bool, cfg: &Config) -> Option<Edit> {
+    pub fn enter(&mut self, shift: bool, messenger: bool, now: u32, cfg: &Config) -> Option<Edit> {
         let before = self.buf.clone();
         let count = words(&self.buf).len();
         let mut edit = None;
         // Одиночное слово вне мессенджера может быть паролем или логином.
         if (messenger || count >= 2) && before.last().is_some_and(|c| !is_space(c)) {
-            let fixed = self.fix_word(cfg);
+            let fixed = self.fix_word(now, cfg);
             if fixed.is_some() {
                 self.buf.pop(); // пробел, добавленный finish
             }
@@ -242,32 +352,40 @@ impl Engine {
             let in_sentence = self.sentence().len();
             if cfg.enter_end && messenger && !shift && plain && in_sentence >= 2 {
                 let mark = self.mark();
-                self.buf.push(Ch { c: mark, ru: false, held: false });
+                self.buf.push(Ch::new(mark, false));
                 edit = Some(diff(&before, &self.buf, to_ru));
             } else {
                 edit = fixed;
             }
         }
-        self.reset(Ctx::Start);
+        let switching = self.switching;
+        self.reset(Ctx::Start, self.trusted);
+        self.switching = switching;
         edit
     }
 
     /// Клавиша отмены: вернуть как было либо сменить раскладку последнего слова.
-    pub fn convert(&mut self) -> Option<Edit> {
+    pub fn convert(&mut self, now: u32) -> Option<Edit> {
         self.last_space = None;
+        self.fixed = None;
         if let Some(u) = self.undo.take() {
-            self.ignore(u.word);
-            let mut before = u.before;
-            before.push(Ch { c: ' ', ru: false, held: false });
-            let edit = diff(&self.buf, &before, u.to_ru.map(|r| !r));
-            self.buf = before;
+            let to_ru = u.to_ru.map(|r| !r);
+            self.switching = to_ru.map(|r| (r, now));
+            let edit = diff(&self.buf, &u.before, to_ru);
+            self.buf = u.before;
+            if to_ru.is_some() {
+                self.reject_last();
+            }
+            // не ставить заглавную снова на следующей же букве
+            self.keep_lower = words(&self.buf).last().map(|w| (w.0, self.buf[w.0].c)).filter(|k| k.1.is_lowercase());
             return Some(edit);
         }
         let &(a, b) = words(&self.buf).last()?;
         let before = self.buf.clone();
         flip(&mut self.buf[a..b]);
         let to_ru = self.buf[b - 1].ru;
-        self.ignore(hash(&chars(&self.buf[a..b])));
+        self.switching = Some((to_ru, now));
+        self.reject_last();
         Some(diff(&before, &self.buf, Some(to_ru)))
     }
 
@@ -284,50 +402,75 @@ impl Engine {
         end_mark(&toks)
     }
 
+    /// Меняет раскладку последнего слова, если она неверна.
+    /// Возвращает номер первого изменённого слова.
+    fn fix_layout(&mut self, all: &[(usize, usize)], complete: bool) -> Option<usize> {
+        let mut first = all.len() - 1;
+        let (a, b) = all[first];
+        let raw = chars(&self.buf[a..b]);
+        let layout = layout_of(&self.buf[a..b])?;
+        let confirmed = first.checked_sub(1).is_some_and(|i| {
+            let w = &self.buf[all[i].0..all[i].1];
+            let s = chars(w);
+            let c = core(&s, layout);
+            layout_of(w) == Some(layout) && c.len() > 1 && freq(c, layout) > 6
+        });
+        if self.hold == Some(a) {
+            if complete {
+                self.ignore(raw);
+            }
+            return None;
+        }
+        let lower: Vec<char> = raw.iter().flat_map(|c| c.to_lowercase()).collect();
+        // начало отменённого слова: ждём, пока станет ясно, оно ли это
+        let maybe_ignored = !complete && self.ignored.iter().any(|i| i.starts_with(&lower));
+        let wrong = if complete { wrong_layout } else { wrong_start };
+        if maybe_ignored || self.is_ignored(&raw) || !wrong(&raw, layout, confirmed) {
+            return None;
+        }
+        if let Some(f) = self.fixed.take_if(|f| f.erased && f.ru == layout && f.start == a)
+            && (raw.starts_with(&f.raw) || f.raw.starts_with(&raw))
+        {
+            self.hold = Some(a);
+            if complete {
+                self.ignore(raw);
+            }
+            return None;
+        }
+        flip(&mut self.buf[a..b]);
+        // Короткие слова перед ним, по которым нельзя было решить сразу: "z gjitk".
+        while first > 0 {
+            let (pa, pb) = all[first - 1];
+            if pb - pa > 2 || layout_of(&self.buf[pa..pb]) != Some(layout) {
+                break;
+            }
+            let w = chars(&self.buf[pa..pb]);
+            let conv: Vec<char> = w.iter().map(|&c| swap(c, layout)).collect();
+            if self.is_ignored(&w) || freq(&conv, !layout) <= freq(&w, layout).max(8) {
+                break;
+            }
+            flip(&mut self.buf[pa..pb]);
+            first -= 1;
+        }
+        self.fixed = Some(Fixed { raw, ru: layout, start: a, erased: false });
+        Some(first)
+    }
+
     /// Исправляет только что законченное слово (и то, что от него зависит).
-    fn fix_word(&mut self, cfg: &Config) -> Option<Edit> {
+    fn fix_word(&mut self, now: u32, cfg: &Config) -> Option<Edit> {
         let before = self.buf.clone();
         let all = words(&self.buf);
         let &(a, b) = all.last()?;
-        let raw = chars(&self.buf[a..b]);
-        let id = hash(&raw);
-        let layout = layout_of(&self.buf[a..b])?;
-        if self.ignored.contains(&id) {
-            return None;
-        }
+        layout_of(&self.buf[a..b])?;
 
-        let mut first = all.len() - 1; // первое изменённое слово
-        let mut to_ru = None;
-        if cfg.layout {
-            let prev = all.len().checked_sub(2).map(|i| all[i]);
-            let confirmed = prev.is_some_and(|(pa, pb)| {
-                let w = &self.buf[pa..pb];
-                let s = chars(w);
-                let c = core(&s, layout);
-                layout_of(w) == Some(layout) && c.len() > 1 && freq(c, layout) > 6
-            });
-            if wrong_layout(&raw, layout, confirmed) {
-                flip(&mut self.buf[a..b]);
-                to_ru = Some(!layout);
-                // Короткие слова перед ним, по которым нельзя было решить сразу: "z gjitk".
-                while first > 0 {
-                    let (pa, pb) = all[first - 1];
-                    if pb - pa > 2 || layout_of(&self.buf[pa..pb]) != Some(layout) {
-                        break;
-                    }
-                    let w = chars(&self.buf[pa..pb]);
-                    let conv: Vec<char> = w.iter().map(|&c| swap(c, layout)).collect();
-                    if self.ignored.contains(&hash(&w)) || freq(&conv, !layout) <= freq(&w, layout).max(8) {
-                        break;
-                    }
-                    flip(&mut self.buf[pa..pb]);
-                    first -= 1;
-                }
-            }
+        let first = if cfg.layout { self.fix_layout(&all, true) } else { None };
+        let to_ru = first.map(|_| self.buf[a].ru);
+        if let Some(ru) = to_ru {
+            self.switching = Some((ru, now));
         }
         if cfg.capitals {
-            for i in first..all.len() {
-                self.capitalize(&all, i);
+            for i in first.unwrap_or(all.len() - 1)..all.len() {
+                self.capitalize(&all, i, true);
             }
         }
         if cfg.commas && self.buf[b - 1].ru {
@@ -336,41 +479,50 @@ impl Engine {
             let mut at = commas(&toks);
             at.sort_unstable();
             for i in at.into_iter().rev() {
-                self.buf.insert(sent[i].1, Ch { c: ',', ru: true, held: false });
+                self.buf.insert(sent[i].1, Ch::new(',', true));
             }
         }
         if self.buf == before {
             return None;
         }
-        self.finish(before, id, to_ru)
+        self.finish(before, to_ru)
     }
 
-    fn capitalize(&mut self, all: &[(usize, usize)], i: usize) {
+    /// `complete` - слово дописано; иначе видны только первые буквы.
+    fn capitalize(&mut self, all: &[(usize, usize)], i: usize, complete: bool) {
         let (a, b) = all[i];
         let w = chars(&self.buf[a..b]);
         let ru = self.buf[a].ru;
-        let first = w[0];
-        if !first.is_lowercase() {
+        let c = core(&w, ru);
+        // адреса, логины, iPhone, одиночные буквы - не начало фразы
+        let wordlike = c.iter().skip(1).all(|&c| is_letter(c, ru) && c.is_lowercase() || c == '-' || c == '\'')
+            && (c.len() > 1 || !complete || freq(c, ru) > 0);
+        if self.buf[a].auto_cap && complete && !wordlike {
+            // по первой букве было не видно, что это "vk.com"
+            self.buf[a].c = w[0].to_lowercase().next().unwrap_or(w[0]);
+            self.buf[a].auto_cap = false;
+            return;
+        }
+        if !w[0].is_lowercase() || self.keep_lower == Some((a, w[0])) {
             return;
         }
         let start = match i.checked_sub(1) {
             None => self.ctx == Ctx::Start,
             Some(p) => ends_sentence(&self.buf[all[p].0..all[p].1]),
         };
-        let c = core(&w, ru);
-        // адреса, логины, iPhone, одиночные буквы - не начало фразы
-        let wordlike =
-            c.iter().all(|&c| is_letter(c, ru) && c.is_lowercase() || c == '-' || c == '\'') && (c.len() > 1 || freq(c, ru) > 0);
-        let i_am = !ru && matches!(w.iter().collect::<String>().as_str(), "i" | "i'm" | "i'll" | "i've" | "i'd");
+        let i_am = complete && !ru && matches!(w.iter().collect::<String>().as_str(), "i" | "i'm" | "i'll" | "i've" | "i'd");
         if start && wordlike || i_am {
-            self.buf[a].c = first.to_uppercase().next().unwrap_or(first);
+            self.buf[a].c = w[0].to_uppercase().next().unwrap_or(w[0]);
+            self.buf[a].auto_cap = true;
         }
     }
 
-    fn finish(&mut self, before: Vec<Ch>, word: u32, to_ru: Option<bool>) -> Option<Edit> {
+    /// `before` - текст без правки и без пробела.
+    fn finish(&mut self, mut before: Vec<Ch>, to_ru: Option<bool>) -> Option<Edit> {
         let edit = diff(&before, &self.buf, to_ru);
-        self.buf.push(Ch { c: ' ', ru: false, held: false });
-        self.undo = Some(Undo { before, word, to_ru });
+        self.buf.push(Ch::new(' ', false));
+        before.push(Ch::new(' ', false));
+        self.undo = Some(Undo { before, to_ru });
         Some(edit)
     }
 }
@@ -392,13 +544,20 @@ mod tests {
         ru: bool,
         now: u32,
         messenger: bool,
+        /// Окно не успевает переключить раскладку.
+        stuck: bool,
     }
 
     impl Field {
         fn new(ru: bool) -> Self {
             let mut e = Engine::default();
-            e.reset(Ctx::Start);
-            Self { e, cfg: Config::default(), text: String::new(), ru, now: 0, messenger: false }
+            e.reset(Ctx::Start, false);
+            Self { e, cfg: Config::default(), text: String::new(), ru, now: 0, messenger: false, stuck: false }
+        }
+        /// Пользователь сам нажал Alt+Shift.
+        fn switch(&mut self, ru: bool) {
+            self.e.layout_may_change();
+            self.ru = ru;
         }
         fn apply(&mut self, edit: Option<Edit>) {
             if let Some(ed) = edit {
@@ -406,7 +565,9 @@ mod tests {
                     self.text.pop().expect("стёрли лишнее");
                 }
                 self.text += &ed.text;
-                self.ru = ed.to_ru.unwrap_or(self.ru);
+                if !self.stuck {
+                    self.ru = ed.to_ru.unwrap_or(self.ru);
+                }
             }
         }
         /// Набор клавиш, заданных символами текущей раскладки.
@@ -420,7 +581,7 @@ mod tests {
                         self.text.push(' ');
                     }
                     '\n' => {
-                        let ed = self.e.enter(false, self.messenger, &self.cfg);
+                        let ed = self.e.enter(false, self.messenger, self.now, &self.cfg);
                         self.apply(ed);
                         self.text.push('\n');
                     }
@@ -429,8 +590,11 @@ mod tests {
                         self.text.pop();
                     }
                     c => {
-                        self.e.char(c, self.ru, false);
-                        self.text.push(c);
+                        let ed = self.e.char(c, self.ru, false, self.now, &self.cfg);
+                        if ed.is_none() {
+                            self.text.push(c);
+                        }
+                        self.apply(ed);
                     }
                 }
             }
@@ -490,7 +654,7 @@ mod tests {
     #[test]
     fn unknown_context_is_not_capitalized() {
         let mut f = Field::new(true);
-        f.e.reset(Ctx::Unknown);
+        f.e.reset(Ctx::Unknown, false);
         f.keys("слово ещё. новое ");
         assert_eq!(f.text, "слово ещё. Новое ");
     }
@@ -500,16 +664,16 @@ mod tests {
         let mut f = Field::new(false);
         f.typed("привет ", true);
         assert_eq!(f.text, "Привет ");
-        let ed = f.e.convert();
+        let ed = f.e.convert(f.now);
         f.apply(ed);
         assert_eq!((f.text.as_str(), f.ru), ("ghbdtn ", false));
         // повторно то же слово уже не трогаем
         f.keys("ghbdtn ");
         assert_eq!(f.text, "ghbdtn ghbdtn ");
-        let ed = f.e.convert();
+        let ed = f.e.convert(f.now);
         f.apply(ed);
         assert_eq!((f.text.as_str(), f.ru), ("ghbdtn привет ", true));
-        let ed = f.e.convert();
+        let ed = f.e.convert(f.now);
         f.apply(ed);
         assert_eq!(f.text, "ghbdtn ghbdtn ");
     }
@@ -519,9 +683,9 @@ mod tests {
         let mut f = Field::new(false);
         f.keys("ghbdtn ").keys(&"\u{8}".repeat(7));
         assert_eq!(f.text, "");
-        f.ru = false;
+        f.switch(false);
         f.keys("ghbdtn ");
-        assert_eq!(f.text, "ghbdtn ");
+        assert_eq!(f.text, "Ghbdtn ");
     }
 
     #[test]
@@ -529,8 +693,8 @@ mod tests {
         let mut f = Field::new(false);
         f.keys("ghbdtn \u{8}");
         assert_eq!(f.text, "Привет");
-        f.ru = false;
-        f.keys("? ghbdtn ");
+        f.switch(false);
+        f.keys("? ").typed("привет ", true);
         assert_eq!(f.text, "Привет? Привет ");
     }
 
@@ -549,9 +713,9 @@ mod tests {
     #[test]
     fn held_keys_are_ignored() {
         let mut e = Engine::default();
-        e.reset(Ctx::Start);
+        e.reset(Ctx::Start, false);
         for c in "ghbdtn".chars() {
-            e.char(c, false, true);
+            assert_eq!(e.char(c, false, true, 0, &Config::default()), None);
         }
         assert_eq!(e.space(0, false, &Config::default()), None);
     }
@@ -561,7 +725,7 @@ mod tests {
         let ctx = |typed: &str, before: &str, start| {
             let mut e = Engine::default();
             for c in typed.chars() {
-                e.char(c, true, false);
+                e.char(c, true, false, 0, &Config::default());
             }
             e.set_context(0, before, start);
             e.ctx
@@ -572,6 +736,118 @@ mod tests {
         assert_eq!(ctx("п", "Привет ", false), Ctx::Mid);
         assert_eq!(ctx("п", "и т.д. ", false), Ctx::Mid);
         assert_eq!(ctx("п", "", false), Ctx::Unknown);
+    }
+
+    fn live(ru: bool) -> Field {
+        let mut f = Field::new(ru);
+        f.e.reset(Ctx::Start, true);
+        f
+    }
+
+    #[test]
+    fn live_fix_inside_word() {
+        let mut f = live(false);
+        f.typed("при", true);
+        assert_eq!((f.text.as_str(), f.ru), ("При", true));
+        f.typed("вет, как дела", true);
+        assert_eq!(f.text, "Привет, как дела");
+        let mut f = live(true);
+        f.typed("hell", false);
+        assert_eq!((f.text.as_str(), f.ru), ("Hell", false));
+        let mut f = live(false);
+        f.typed("я поше", true);
+        assert_eq!(f.text, "Я поше");
+    }
+
+    #[test]
+    fn live_capital_on_first_letter() {
+        let mut f = live(true);
+        f.keys("привет. к");
+        assert_eq!(f.text, "Привет. К");
+        // стёр заглавную и набрал ту же строчную - уважаем
+        f.keys("\u{8}как так ");
+        assert_eq!(f.text, "Привет. как так ");
+        // а опечатку в первой букве - нет
+        let mut f = live(true);
+        f.keys("р\u{8}привет");
+        assert_eq!(f.text, "Привет");
+        let mut f = live(false);
+        f.keys("vk.com ");
+        assert_eq!(f.text, "vk.com ");
+    }
+
+    #[test]
+    fn first_word_in_unknown_field_waits_for_space() {
+        let mut f = Field::new(false);
+        f.keys("ghbdtn");
+        assert_eq!(f.text, "ghbdtn");
+        f.typed(" мир как", true);
+        assert_eq!(f.text, "Привет, мир как");
+    }
+
+    #[test]
+    fn late_layout_switch_loses_nothing() {
+        let mut f = live(false);
+        f.stuck = true;
+        f.now = 1000;
+        for c in "ghbdtn? rfr ltkf".chars() {
+            f.now -= 50;
+            f.keys(&c.to_string());
+        }
+        assert_eq!(f.text, "Привет, как дела");
+    }
+
+    #[test]
+    fn undo_live_fix() {
+        let mut f = live(false);
+        f.keys("ghb");
+        assert_eq!(f.text, "При");
+        let ed = f.e.convert(f.now);
+        f.apply(ed);
+        assert_eq!((f.text.as_str(), f.ru), ("Ghb", false));
+        f.keys("dtn ");
+        assert_eq!(f.text, "Ghbdtn ");
+        // другие слова на те же буквы по-прежнему исправляются
+        f.typed("просто", true);
+        assert_eq!(f.text, "Ghbdtn просто");
+        // отмена, когда слово уже дописано
+        let mut f = live(false);
+        f.typed("привет", true);
+        let ed = f.e.convert(f.now);
+        f.apply(ed);
+        assert_eq!((f.text.as_str(), f.ru), ("Ghbdtn", false));
+        f.keys("s ");
+        assert_eq!(f.text, "Ghbdtns ");
+    }
+
+    #[test]
+    fn undo_whole_word_while_layout_is_late() {
+        let mut f = live(false);
+        f.stuck = true;
+        f.keys("ghbdtn ");
+        assert_eq!(f.text, "Привет ");
+        let ed = f.e.convert(f.now);
+        f.apply(ed);
+        assert_eq!(f.text, "Ghbdtn ");
+    }
+
+    #[test]
+    fn undo_live_capital() {
+        let mut f = live(true);
+        f.keys("п");
+        let ed = f.e.convert(f.now);
+        f.apply(ed);
+        f.keys("ривет ");
+        assert_eq!(f.text, "привет ");
+    }
+
+    #[test]
+    fn erased_word_is_still_fixed_later() {
+        let mut f = live(false);
+        f.typed("привет", true).keys(&"\u{8}".repeat(6)).typed("пока ", true);
+        f.switch(false);
+        f.typed("привет ", true);
+        assert_eq!(f.text, "Пока привет ");
     }
 
     #[test]

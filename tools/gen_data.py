@@ -4,6 +4,7 @@
     pip install wordfreq && python3 tools/gen_data.py
 
 <lang>.dict - отсортированные u32 LE: 28 старших бит - FNV-1a хеш слова, 4 младших - частотность.
+<lang>.pre  - то же для начал слов длиной 3-5 букв, частотность - суммарная по словам.
 <lang>.tri  - по байту на триграмму: -log2(p) * 8. Индекс 0 алфавита - граница слова.
 """
 import math, pathlib, struct
@@ -39,6 +40,16 @@ for lang, (abc, limit) in LANGS.items():
             hashes[k] = max(hashes.get(k, 0), min(15, max(1, round(z * 2))))
     data = b"".join(struct.pack("<I", k << 4 | v) for k, v in sorted(hashes.items()))
     (OUT / f"{lang}.dict").write_bytes(data)
+
+    mass = Counter()
+    for w, z in best:
+        for n in range(3, min(5, len(w)) + 1):
+            mass[w[:n]] += 10 ** z
+    pre = {}
+    for w, m in mass.items():
+        k = fnv(w) >> 4
+        pre[k] = max(pre.get(k, 0), min(15, max(1, round(math.log10(m) * 2))))
+    (OUT / f"{lang}.pre").write_bytes(b"".join(struct.pack("<I", k << 4 | v) for k, v in sorted(pre.items())))
 
     idx = {c: i + 1 for i, c in enumerate(abc)}
     n = len(abc) + 1

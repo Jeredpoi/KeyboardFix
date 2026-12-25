@@ -7,12 +7,23 @@ use crate::layout::swap;
 
 struct Lang {
     dict: &'static [u8],
+    pre: &'static [u8],
     tri: &'static [u8],
     size: usize,
 }
 
-static EN: Lang = Lang { dict: include_bytes!("../data/en.dict"), tri: include_bytes!("../data/en.tri"), size: 27 };
-static RU: Lang = Lang { dict: include_bytes!("../data/ru.dict"), tri: include_bytes!("../data/ru.tri"), size: 33 };
+static EN: Lang = Lang {
+    dict: include_bytes!("../data/en.dict"),
+    pre: include_bytes!("../data/en.pre"),
+    tri: include_bytes!("../data/en.tri"),
+    size: 27,
+};
+static RU: Lang = Lang {
+    dict: include_bytes!("../data/ru.dict"),
+    pre: include_bytes!("../data/ru.pre"),
+    tri: include_bytes!("../data/ru.tri"),
+    size: 33,
+};
 
 fn lang(ru: bool) -> &'static Lang {
     if ru { &RU } else { &EN }
@@ -49,8 +60,16 @@ pub fn freq(word: &[char], ru: bool) -> u32 {
     if !word.iter().all(|&c| is_letter(c, ru)) {
         return 0;
     }
+    find(lang(ru).dict, word)
+}
+
+/// Частотность начала слова (3-5 букв): 0 - так не начинается ни одно слово.
+fn prefix_freq(start: &[char], ru: bool) -> u32 {
+    find(lang(ru).pre, start)
+}
+
+fn find(dict: &[u8], word: &[char]) -> u32 {
     let key = hash(word) >> 4;
-    let dict = lang(ru).dict;
     let at = |i: usize| u32::from_le_bytes([dict[i * 4], dict[i * 4 + 1], dict[i * 4 + 2], dict[i * 4 + 3]]);
     let (mut lo, mut hi) = (0, dict.len() / 4);
     while lo < hi {
@@ -94,6 +113,31 @@ const KEEP_RU: [&str; 2] = ["вк", "руб"];
 /// Знаки там, где в английском тексте их не бывает: "to`" - это "ещё".
 fn odd_shape(raw: &[char]) -> bool {
     raw.iter().any(|c| "`[]~{}".contains(*c)) || raw.len() > 2 && ";,.:<>".contains(raw[0])
+}
+
+/// То же по первым буквам, пока слово ещё набирают. Строже, чем для целого
+/// слова: в сомнительном случае решение подождёт пробела.
+pub fn wrong_start(raw: &[char], ru: bool, confirmed: bool) -> bool {
+    if !(3..=5).contains(&raw.len()) || raw[1..].iter().any(|c| c.is_uppercase()) {
+        return false;
+    }
+    // "еру" - это и "the", и начало "ерунды"
+    if raw.len() == 3 && raw.iter().flat_map(|c| c.to_lowercase()).eq("еру".chars()) {
+        return false;
+    }
+    let conv: Vec<char> = raw.iter().map(|&c| swap(c, ru)).collect();
+    if !conv.iter().all(|&c| is_letter(c, !ru)) {
+        return false;
+    }
+    let orig = core(raw, ru);
+    let known = if orig.len() == raw.len() {
+        prefix_freq(raw, ru)
+    } else if freq(orig, ru) > 0 && !odd_shape(raw) {
+        return false; // "it.", "so," - слово со знаком
+    } else {
+        0
+    };
+    prefix_freq(conv.as_slice(), !ru) >= (known + 6).max(9) + if confirmed { 2 } else { 0 }
 }
 
 /// Набрано ли слово не в той раскладке. `confirmed` - предыдущее слово

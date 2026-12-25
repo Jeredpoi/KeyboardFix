@@ -1,32 +1,22 @@
 //! Значок в трее и меню.
 
-use super::{wide, with};
+use super::{open_ui, wide, with};
+use keyboardfix::ipc;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
-const ID_FLAG: usize = 100;
+const ID_ENABLED: usize = 100;
+const ID_SETTINGS: usize = 101;
 const ID_EXCLUDE: usize = 200;
-const ID_AUTOSTART: usize = 201;
-const ID_CONFIG: usize = 202;
+const ID_TRAINER: usize = 202;
+const ID_UPDATE: usize = 201;
 const ID_EXIT: usize = 203;
-const LABELS: [&str; 8] = [
-    "Включено",
-    "Исправлять раскладку",
-    "Заглавные буквы",
-    "Запятые",
-    "Два пробела - точка или ?",
-    "Точка или ? по Enter в мессенджерах",
-    "Заглавная после клика мышью везде",
-    "Двойной Shift - исправить последнее слово",
-];
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// Проводник рассылает его после перезапуска - значок надо добавить заново.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -57,16 +47,10 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-pub fn add(hwnd: HWND, hello: bool) {
+pub fn add(hwnd: HWND) {
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
-        let mut d = data(hwnd);
-        if hello {
-            d.uFlags |= NIF_INFO;
-            copy(&mut d.szInfoTitle, "KeyboardFix работает");
-            copy(&mut d.szInfo, "Просто печатайте. Pause отменяет исправление, настройки - в этом значке.");
-        }
-        Shell_NotifyIconW(NIM_ADD, &d);
+        Shell_NotifyIconW(NIM_ADD, &data(hwnd));
     }
 }
 
@@ -74,44 +58,11 @@ pub fn remove(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &data(hwnd)) };
 }
 
-fn autostart() -> bool {
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
-            wide("KeyboardFix").as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-        ) == 0
-    }
-}
-
-fn set_autostart(on: bool) {
-    let (key, name) = (wide(RUN_KEY), wide("KeyboardFix"));
-    unsafe {
-        if !on {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
-        } else if let Ok(exe) = std::env::current_exe() {
-            let value = wide(&format!("\"{}\"", exe.display()));
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                value.as_ptr().cast(),
-                (value.len() * 2) as u32,
-            );
-        }
-    }
-}
-
 fn menu(hwnd: HWND) {
-    let Some((flags, exe, excluded)) = with(|a| {
+    let Some((enabled, exe, excluded)) = with(|a| {
         let exe = a.target_exe().to_string();
         let excluded = a.cfg.exclude.contains(&exe);
-        (a.cfg.flags().map(|(_, f)| *f), exe, excluded)
+        (a.cfg.enabled, exe, excluded)
     }) else {
         return;
     };
@@ -121,18 +72,14 @@ fn menu(hwnd: HWND) {
             AppendMenuW(m, MF_STRING | if on { MF_CHECKED } else { 0 }, id, wide(text).as_ptr());
         };
         let line = || AppendMenuW(m, MF_SEPARATOR, 0, null());
-        for (i, label) in LABELS.iter().enumerate() {
-            item(ID_FLAG + i, label, flags[i]);
-            if i == 0 {
-                line();
-            }
+        item(ID_ENABLED, "Включено", enabled);
+        if !exe.is_empty() {
+            item(ID_EXCLUDE, &format!("Не исправлять в {}", exe.replace('&', "&&")), excluded);
         }
         line();
-        if !exe.is_empty() {
-            item(ID_EXCLUDE, &format!("Не вмешиваться в {}", exe.replace('&', "&&")), excluded);
-        }
-        item(ID_AUTOSTART, "Запускать вместе с Windows", autostart());
-        item(ID_CONFIG, "Открыть файл настроек", false);
+        item(ID_SETTINGS, "Настройки", false);
+        item(ID_TRAINER, "Тренажёр печати", false);
+        item(ID_UPDATE, "Проверить обновления", false);
         line();
         item(ID_EXIT, "Выход", false);
 
@@ -145,7 +92,7 @@ fn menu(hwnd: HWND) {
     }
 }
 
-fn toggle(hwnd: HWND, i: usize) {
+pub fn toggle(hwnd: HWND, i: usize) {
     with(|a| {
         for (n, (_, f)) in a.cfg.flags().into_iter().enumerate() {
             if n == i {
@@ -154,6 +101,11 @@ fn toggle(hwnd: HWND, i: usize) {
         }
         a.save();
     });
+    refresh(hwnd);
+}
+
+/// Перерисовывает значок после смены настроек.
+pub fn refresh(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data(hwnd)) };
 }
 
@@ -168,25 +120,13 @@ fn command(hwnd: HWND, id: usize, exe: String) {
                 a.save();
             });
         }
-        ID_AUTOSTART => set_autostart(!autostart()),
-        ID_CONFIG => {
-            if let Some(path) = with(|a| wide(&a.config_path().display().to_string())) {
-                unsafe {
-                    ShellExecuteW(
-                        null_mut(),
-                        null(),
-                        wide("notepad.exe").as_ptr(),
-                        wide(&format!("\"{}\"", String::from_utf16_lossy(&path[..path.len() - 1]))).as_ptr(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    )
-                };
-            }
-        }
+        ID_ENABLED => toggle(hwnd, 0),
+        ID_SETTINGS => open_ui(ipc::PAGE_HOME),
+        ID_TRAINER => open_ui(ipc::PAGE_TRAINER),
+        ID_UPDATE => open_ui(ipc::PAGE_UPDATE),
         ID_EXIT => {
             unsafe { DestroyWindow(hwnd) };
         }
-        _ if (ID_FLAG..ID_FLAG + LABELS.len()).contains(&id) => toggle(hwnd, id - ID_FLAG),
         _ => {}
     }
 }
@@ -195,14 +135,14 @@ fn command(hwnd: HWND, id: usize, exe: String) {
 pub fn handle(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> bool {
     if msg == WM_TRAY {
         match lp as u32 {
-            WM_LBUTTONUP => toggle(hwnd, 0),
+            WM_LBUTTONUP => open_ui(ipc::PAGE_HOME),
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         }
         return true;
     }
     if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
-        add(hwnd, false);
+        add(hwnd);
         return true;
     }
     false

@@ -110,8 +110,15 @@ fn main() {
             ("", "hello world  ", 20, "Hello world. "),
             ("Some text ", "ghbdtn ", 20, "Some text привет "),
             ("Done. ", "hello ", 20, "Done. Hello "),
-            ("", "ghbdtn \u{13}", 20, "ghbdtn "),
-            ("", "hello\nworld ", 20, "hello\r\nWorld "),
+            ("", "hello\nworld ", 20, "Hello\r\nWorld "),
+            // на лету: без пробела в конце
+            ("", "ghbdtn", 30, "Привет"),
+            ("", "ghbdtn? rfr ltkf", 0, "Привет, как дела"),
+            ("", "z gjitk ljvjq", 10, "Я пошел домой"),
+            ("Some text ", "ghbdtn", 30, "Some text привет"),
+            ("", "visit github.com now", 5, "Visit github.com now"),
+            // отмена - последней: отменённое слово больше не исправляется
+            ("", "ghbdtn \u{13}", 20, "Ghbdtn "),
         ];
         for (init, keys, gap, want) in cases {
             // Esc сбрасывает буфер программы
@@ -121,8 +128,11 @@ fn main() {
             ActivateKeyboardLayout(en, 0);
             SetWindowTextW(hwnd, wide(init).as_ptr());
             SendMessageW(hwnd, 0xB1, 1000, 1000);
+            let mut slowest = 0;
             for c in keys.chars() {
+                let t = std::time::Instant::now();
                 press(c);
+                slowest = slowest.max(t.elapsed().as_millis());
                 if gap > 0 {
                     pump(gap);
                 }
@@ -133,11 +143,12 @@ fn main() {
             let got = String::from_utf16_lossy(&buf[..n as usize]);
             let ok = got == want;
             failed += u32::from(!ok);
-            if has_ru && got == "Привет " {
+            if has_ru && got.starts_with("Привет") && gap > 0 {
                 let lang = GetKeyboardLayout(0) as usize & 0xFFFF;
                 println!("раскладка после исправления: {lang:#x}");
                 failed += u32::from(lang != 0x419);
             }
+            print!("[до {slowest} мс] ");
             println!(
                 "{} {init:?} + {keys:?} -> {got:?}{}",
                 if ok { "OK  " } else { "FAIL" },
@@ -164,5 +175,6 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
     let _ = app.kill();
+    let _ = app.wait();
     std::process::exit(failed as i32);
 }

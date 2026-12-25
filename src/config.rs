@@ -4,6 +4,8 @@
 pub struct Config {
     pub enabled: bool,
     pub layout: bool,
+    /// Исправлять, не дожидаясь пробела.
+    pub live: bool,
     pub capitals: bool,
     pub commas: bool,
     pub double_space: bool,
@@ -28,6 +30,7 @@ impl Default for Config {
         Self {
             enabled: true,
             layout: true,
+            live: true,
             capitals: true,
             commas: true,
             double_space: true,
@@ -41,10 +44,11 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn flags(&mut self) -> [(&'static str, &mut bool); 8] {
+    pub fn flags(&mut self) -> [(&'static str, &mut bool); 9] {
         [
             ("enabled", &mut self.enabled),
             ("layout", &mut self.layout),
+            ("live", &mut self.live),
             ("capitals", &mut self.capitals),
             ("commas", &mut self.commas),
             ("double_space", &mut self.double_space),

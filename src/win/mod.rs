@@ -8,7 +8,7 @@ mod tray;
 
 use keyboardfix::config::Config;
 use keyboardfix::engine::{Ctx, Edit, Engine};
-use keyboardfix::layout;
+use keyboardfix::{ipc, layout};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// Метка наших событий, чтобы хук их пропускал.
 const MAGIC: usize = 0x4B46_4958;
 const WM_QUERY_CONTEXT: u32 = WM_APP + 2;
+/// Здесь не вводят паролей - можно править первое же слово на лету.
+const OFFICE: [&str; 5] = ["winword.exe", "powerpnt.exe", "onenote.exe", "wordpad.exe", "obsidian.exe"];
 const WM_SYNC_MOUSE: u32 = WM_APP + 3;
 const TIMER_REHOOK: usize = 1;
 const EM_GETSEL: u32 = 0xB0;
@@ -41,6 +43,9 @@ struct Target {
     exe: String,
     excluded: bool,
     messenger: bool,
+    trusted: bool,
+    /// Окно самой программы.
+    own: bool,
 }
 
 pub struct App {
@@ -191,6 +196,11 @@ enum Action {
 }
 
 impl App {
+    /// Курсор куда-то переставили мышью или сменой окна.
+    fn moved(&mut self) {
+        self.engine.reset(self.click_ctx(), self.target.trusted);
+    }
+
     fn click_ctx(&self) -> Ctx {
         if self.target.messenger || self.cfg.cap_after_click { Ctx::Start } else { Ctx::Unknown }
     }
@@ -201,13 +211,16 @@ impl App {
             return;
         }
         let exe = exe_name(fg);
+        let messenger = self.cfg.messengers.contains(&exe);
         self.target = Target {
             hwnd: fg as isize,
             excluded: self.cfg.exclude.contains(&exe),
-            messenger: self.cfg.messengers.contains(&exe),
+            messenger,
+            own: class_name(fg) == ipc::UI_CLASS.to_lowercase(),
+            trusted: messenger || OFFICE.contains(&exe.as_str()),
             exe,
         };
-        self.engine.reset(self.click_ctx());
+        self.moved();
     }
 
     pub fn target_exe(&self) -> &str {
@@ -219,13 +232,17 @@ impl App {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&self.path, self.cfg.render());
-        // список исключений мог измениться
-        self.target = Target::default();
-        self.engine.reset(Ctx::Unknown);
+        self.forget_target();
+        let ui = find(ipc::UI_CLASS);
+        if !ui.is_null() {
+            unsafe { PostMessageW(ui, ipc::WM_RELOAD, 0, 0) };
+        }
     }
 
-    pub fn config_path(&self) -> &std::path::Path {
-        &self.path
+    /// Список исключений мог измениться - определим окно заново.
+    fn forget_target(&mut self) {
+        self.target = Target::default();
+        self.engine.reset(Ctx::Unknown, false);
     }
 
     fn hook_keyboard(&mut self) {
@@ -260,12 +277,22 @@ impl App {
         if k.time.wrapping_sub(std::mem::replace(&mut self.shift_tap, k.time)) < 350 {
             self.shift_tap = 0;
             if self.cfg.enabled
-                && let Some(edit) = self.engine.convert()
+                && let Some(edit) = self.engine.convert(k.time)
             {
                 return Action::Replace(edit, None);
             }
         }
         Action::Pass
+    }
+
+    /// Последняя проверка перед вмешательством в текст.
+    fn replace(&mut self, edit: Edit, tail: Option<(u16, u16)>) -> Action {
+        let fg = self.target.hwnd as HWND;
+        if is_fullscreen_game(fg) || is_password(focused(fg).0) {
+            self.engine.reset(Ctx::Unknown, false);
+            return Action::Pass;
+        }
+        Action::Replace(edit, tail)
     }
 
     fn key_down(&mut self, k: &KBDLLHOOKSTRUCT) -> Action {
@@ -280,6 +307,9 @@ impl App {
         }
         if !self.cfg.enabled {
             return Action::Pass;
+        }
+        if matches!(vk, VK_LCONTROL | VK_RCONTROL | VK_CONTROL | VK_LMENU | VK_RMENU | VK_MENU | VK_LWIN | VK_RWIN) {
+            self.engine.layout_may_change();
         }
         // Модификаторы сами по себе курсор не двигают.
         if is_shift
@@ -300,50 +330,52 @@ impl App {
             return Action::Pass;
         }
         self.refresh_target();
+        // идёт тренировка слепой печати
+        if self.target.own && !unsafe { GetPropW(self.target.hwnd as HWND, wide(ipc::RAW_PROP).as_ptr()) }.is_null() {
+            return Action::Pass;
+        }
         if pressed(VK_CONTROL) || pressed(VK_MENU) || pressed(VK_LWIN) || pressed(VK_RWIN) {
-            self.engine.reset(Ctx::Unknown);
+            self.engine.reset(Ctx::Unknown, false);
             return Action::Pass;
         }
         // Чужой программный ввод (макросы, менеджеры паролей) не разбираем.
         if k.flags & LLKHF_INJECTED != 0 && !self.accept_injected {
-            self.engine.reset(Ctx::Unknown);
+            self.engine.reset(Ctx::Unknown, false);
             return Action::Pass;
         }
         let shift = pressed(VK_SHIFT);
         let scan = k.scanCode as u16;
         // В исключённых программах работает только ручное исправление.
+        let off = Config {
+            layout: false,
+            live: false,
+            capitals: false,
+            commas: false,
+            double_space: false,
+            enter_end: false,
+            exclude: Vec::new(),
+            messengers: Vec::new(),
+            ..self.cfg
+        };
         let auto = !self.target.excluded;
+        let cfg = if auto { &self.cfg } else { &off };
 
         match vk {
             VK_PAUSE => {
-                return match self.engine.convert() {
+                return match self.engine.convert(k.time) {
                     Some(edit) => Action::Replace(edit, None),
                     None => Action::Pass,
                 };
             }
             VK_BACK => self.engine.backspace(),
             VK_SPACE | VK_RETURN => {
-                let off = Config {
-                    layout: false,
-                    capitals: false,
-                    commas: false,
-                    double_space: false,
-                    enter_end: false,
-                    ..Config::default()
-                };
-                let cfg = if auto { &self.cfg } else { &off };
                 let edit = if vk == VK_SPACE {
                     self.engine.space(k.time, held, cfg)
                 } else {
-                    self.engine.enter(shift, self.target.messenger, cfg)
+                    self.engine.enter(shift, self.target.messenger, k.time, cfg)
                 };
                 if let Some(edit) = edit {
-                    let fg = self.target.hwnd as HWND;
-                    if is_fullscreen_game(fg) || is_password(focused(fg).0) {
-                        self.engine.reset(Ctx::Unknown);
-                        return Action::Pass;
-                    }
-                    return Action::Replace(edit, Some((vk, scan)));
+                    return self.replace(edit, Some((vk, scan)));
                 }
             }
             // в игре буфер не заводим - значит, нет и хука мыши
@@ -360,13 +392,16 @@ impl App {
                 };
                 match c {
                     Some(c) => {
-                        self.engine.char(c, lang == Some(true), held);
+                        let edit = self.engine.char(c, lang == Some(true), held, k.time, cfg);
                         if auto && self.engine.wants_context() {
                             unsafe { PostMessageW(self.hwnd, WM_QUERY_CONTEXT, self.engine.generation as WPARAM, 0) };
                         }
+                        if let Some(edit) = edit {
+                            return self.replace(edit, None);
+                        }
                     }
                     // стрелки, Tab, Esc, Delete, F-клавиши
-                    None => self.engine.reset(Ctx::Unknown),
+                    None => self.engine.reset(Ctx::Unknown, false),
                 }
             }
         }
@@ -395,7 +430,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     let key_down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                     if !sent {
-                        with(|app| app.engine.reset(Ctx::Unknown));
+                        with(|app| app.engine.reset(Ctx::Unknown, false));
                     }
                     if sent && key_down {
                         return 1;
@@ -410,8 +445,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
         with(|app| {
-            let ctx = app.click_ctx();
-            app.engine.reset(ctx);
+            app.moved();
             // снимаем хук не изнутри него самого, а чуть позже
             unsafe { PostMessageW(app.hwnd, WM_SYNC_MOUSE, 0, 0) };
         });
@@ -424,7 +458,7 @@ fn query_context(generation: u32) {
     unsafe {
         let (edit, _) = focused(GetForegroundWindow());
         let class = class_name(edit);
-        if !class.contains("edit") {
+        if !class.contains("edit") || is_password(edit) {
             return;
         }
         let ask = |msg, wp: WPARAM, lp: LPARAM| {
@@ -466,6 +500,17 @@ fn query_context(generation: u32) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_QUERY_CONTEXT => query_context(wp as u32),
+        ipc::WM_SHOW => open_ui(ipc::PAGE_HOME),
+        ipc::WM_RELOAD => {
+            with(|app| {
+                app.cfg = load(&app.path);
+                app.forget_target();
+            });
+            tray::refresh(hwnd);
+        }
+        ipc::WM_QUIT_CORE => unsafe {
+            DestroyWindow(hwnd);
+        },
         WM_SYNC_MOUSE => {
             with(App::sync_mouse_hook);
         }
@@ -488,13 +533,45 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     0
 }
 
+fn find(class: &str) -> HWND {
+    unsafe { FindWindowW(wide(class).as_ptr(), null()) }
+}
+
+fn load(path: &std::path::Path) -> Config {
+    std::fs::read(path).map(|b| Config::parse(&String::from_utf8_lossy(&b))).unwrap_or_default()
+}
+
+/// Показывает окно программы: уже открытое или новым процессом.
+pub fn open_ui(page: usize) {
+    let ui = find(ipc::UI_CLASS);
+    if !ui.is_null() {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(ui, &mut pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(ui, ipc::WM_PAGE, page, 0);
+        }
+        return;
+    }
+    let Some(path) = with(|a| a.path.clone()) else { return };
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(child) = std::process::Command::new(exe).arg("--ui").arg(page.to_string()).arg("--config").arg(path).spawn()
+    {
+        unsafe { AllowSetForegroundWindow(child.id()) };
+    }
+}
+
 pub fn run() {
-    let mut accept_injected = false;
+    let (mut accept_injected, mut updated, mut show) = (false, false, false);
     let mut path = None;
+    let mut ui: Option<usize> = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--accept-injected") => accept_injected = true,
+            Some("--updated") => updated = true,
+            Some("--settings") => show = true,
+            Some("--ui") => ui = args.next().and_then(|p| p.to_str()?.parse().ok()),
             Some("--config") => path = args.next().map(PathBuf::from),
             _ => {}
         }
@@ -503,19 +580,33 @@ pub fn run() {
         let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
         base.join("KeyboardFix").join("config.ini")
     });
+    if let Some(page) = ui {
+        return crate::ui::run(path, page);
+    }
 
     unsafe {
-        let mutex = CreateMutexW(null(), 1, wide("Local\\KeyboardFix.Single").as_ptr());
-        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+        let mutex = CreateMutexW(null(), 0, wide("Local\\KeyboardFix.Single").as_ptr());
+        // после обновления ждём, пока прежняя версия закроется
+        if mutex.is_null() || WaitForSingleObject(mutex, if updated { 10_000 } else { 0 }) == WAIT_TIMEOUT {
+            let running = find(ipc::CORE_CLASS);
+            if !running.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(running, &mut pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(running, ipc::WM_SHOW, 0, 0);
+            }
             return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            keyboardfix::update::cleanup(&exe);
         }
         // Хук обязан отвечать мгновенно даже под нагрузкой; работы у потока почти нет.
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
         let first_run = !path.exists();
-        let cfg = std::fs::read(&path).map(|b| Config::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        let cfg = load(&path);
         let instance = GetModuleHandleW(null());
-        let class = wide("KeyboardFixWindow");
+        let class = wide(ipc::CORE_CLASS);
         let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: instance, lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
         // Обычное скрытое окно, а не HWND_MESSAGE: иначе не придут TaskbarCreated и WM_POWERBROADCAST.
@@ -563,7 +654,10 @@ pub fn run() {
             app.save();
         }
         APP.with(|a| *a.borrow_mut() = Some(app));
-        tray::add(hwnd, first_run);
+        tray::add(hwnd);
+        if first_run || updated || show {
+            open_ui(if updated { ipc::PAGE_UPDATE } else { ipc::PAGE_HOME });
+        }
         SetTimer(hwnd, TIMER_REHOOK, 5 * 60 * 1000, None);
 
         let mut msg: MSG = zeroed();
