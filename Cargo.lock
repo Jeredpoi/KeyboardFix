@@ -29,6 +29,7 @@ name = "keyboardfix"
 version = "0.2.0"
 dependencies = [
  "windows",
+ "windows-numerics",
  "windows-sys",
  "winresource",
 ]
