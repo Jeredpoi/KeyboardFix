@@ -182,6 +182,15 @@ fn ends_sentence(w: &[Ch]) -> bool {
     body.chars().count() > 1 && !ABBR.split(' ').any(|a| a == body)
 }
 
+/// Набрано заведомо не в той раскладке: такого слова нет, а перевод есть в словаре.
+fn obvious(raw: &[char], ru: bool) -> bool {
+    let conv: Vec<char> = raw.iter().map(|&c| swap(c, ru)).collect();
+    let conv = core(&conv, !ru);
+    // короткие слова похожи на логины и сокращения
+    let least = if conv.len() > 3 { 1 } else { 9 };
+    conv.len() > 2 && freq(core(raw, ru), ru) == 0 && freq(conv, !ru) >= least
+}
+
 impl Engine {
     /// Курсор переместился. `trusted` - известно, что это поле для текста.
     pub fn reset(&mut self, ctx: Ctx, trusted: bool) {
@@ -317,7 +326,12 @@ impl Engine {
         }
     }
 
-    fn ignore(&mut self, word: Vec<char>) {
+    /// Запоминает слово, которое не надо исправлять. "ghbdtn" не запоминается:
+    /// это всегда "привет", и отмена относится только к этому месту.
+    fn ignore(&mut self, word: Vec<char>, ru: bool) {
+        if obvious(&word, ru) {
+            return;
+        }
         if self.ignored.len() >= 64 {
             self.ignored.remove(0);
         }
@@ -332,10 +346,9 @@ impl Engine {
     /// Последнее слово больше не исправлять.
     fn reject_last(&mut self) {
         let Some(&(a, b)) = words(&self.buf).last() else { return };
-        if b == self.buf.len() {
-            self.hold = Some(a);
-        } else {
-            self.ignore(chars(&self.buf[a..b]));
+        self.hold = Some(a);
+        if b < self.buf.len() {
+            self.ignore(chars(&self.buf[a..b]), self.buf[a].ru);
         }
     }
 
@@ -447,7 +460,7 @@ impl Engine {
         });
         if self.hold == Some(a) {
             if complete {
-                self.ignore(raw);
+                self.ignore(raw, layout);
             }
             return None;
         }
@@ -460,10 +473,11 @@ impl Engine {
         }
         if let Some(f) = self.fixed.take_if(|f| f.erased && f.ru == layout && f.start == a)
             && (raw.starts_with(&f.raw) || f.raw.starts_with(&raw))
+            && !obvious(&raw, layout)
         {
             self.hold = Some(a);
             if complete {
-                self.ignore(raw);
+                self.ignore(raw, layout);
             }
             return None;
         }
@@ -483,7 +497,7 @@ impl Engine {
                 (3, f @ ..6) => f + 1,
                 _ => break,
             };
-            if self.is_ignored(&w) || freq(c, !layout) < least {
+            if self.hold == Some(pa) || self.is_ignored(&w) || freq(c, !layout) < least {
                 break;
             }
             flip(&mut self.buf[pa..pb]);
@@ -705,28 +719,58 @@ mod tests {
         let mut f = Field::new(false);
         f.typed("привет ", true);
         assert_eq!(f.text, "Привет ");
+        for want in [("ghbdtn ", false), ("привет ", true), ("ghbdtn ", false)] {
+            let ed = f.e.convert(f.now);
+            f.apply(ed);
+            assert_eq!((f.text.as_str(), f.ru), want);
+        }
+        // отмена касается только этого места
+        f.typed("привет ", true);
+        assert_eq!(f.text, "ghbdtn привет ");
+    }
+
+    #[test]
+    fn undo_teaches_unusual_words() {
+        let mut f = Field::new(false);
+        f.typed("автозамена ", true);
+        assert_eq!(f.text, "Автозамена ");
         let ed = f.e.convert(f.now);
         f.apply(ed);
-        assert_eq!((f.text.as_str(), f.ru), ("ghbdtn ", false));
-        // повторно то же слово уже не трогаем
-        f.keys("ghbdtn ");
-        assert_eq!(f.text, "ghbdtn ghbdtn ");
-        let ed = f.e.convert(f.now);
-        f.apply(ed);
-        assert_eq!((f.text.as_str(), f.ru), ("ghbdtn привет ", true));
-        let ed = f.e.convert(f.now);
-        f.apply(ed);
-        assert_eq!(f.text, "ghbdtn ghbdtn ");
+        f.typed("автозамена ", true);
+        assert_eq!(f.text, "fdnjpfvtyf fdnjpfvtyf ");
     }
 
     #[test]
     fn backspace_rejects_fix() {
         let mut f = Field::new(false);
-        f.keys("ghbdtn ").keys(&"\u{8}".repeat(7));
+        f.typed("автозамена ", true).keys(&"\u{8}".repeat(11));
         assert_eq!(f.text, "");
         f.switch(false);
-        f.keys("ghbdtn ");
-        assert_eq!(f.text, "Ghbdtn ");
+        f.typed("автозамена ", true);
+        assert_eq!(f.text, "Fdnjpfvtyf ");
+    }
+
+    /// Человек пробует программу: стирает и набирает то же самое ещё раз.
+    #[test]
+    fn plain_words_are_fixed_every_time() {
+        for trusted in [true, false] {
+            let mut f = if trusted { live(false) } else { Field::new(false) };
+            for _ in 0..4 {
+                f.switch(false);
+                f.typed("привет как дела", true).keys(" ");
+                assert_eq!(f.text, "Привет, как дела ");
+                f.keys(&"\u{8}".repeat(17));
+                assert_eq!(f.text, "");
+            }
+            // то же после отмены
+            f.switch(false);
+            f.typed("привет ", true);
+            let ed = f.e.convert(f.now);
+            f.apply(ed);
+            f.keys(&"\u{8}".repeat(7));
+            f.typed("привет ", true);
+            assert_eq!(f.text, "Привет ");
+        }
     }
 
     #[test]
