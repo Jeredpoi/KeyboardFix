@@ -1,6 +1,7 @@
 //! Правила пунктуации. Принцип: лучше пропустить запятую, чем поставить лишнюю.
 
-use crate::marks::{self, LAST, PENDING};
+use crate::learn::Learned;
+use crate::marks::{LAST, PENDING, RIGHT};
 
 /// Слово предложения.
 pub struct Tok {
@@ -29,7 +30,7 @@ const KNOW_EXACT: &str = "рад рада рады жаль жалко хоро�
 const KNOW_HOW: &str = "знаю знаеш знает знал поним понял помню помниш";
 const INTRO: &str = "кстати наверное наверно конечно например пожалуйста во-первых во-вторых в-третьих по-моему по-твоему безусловно разумеется видимо";
 /// Вводные только в начале: "короче, пошли", но "стало короче и проще".
-const INTRO_FIRST: &str = "итак короче впрочем ура ого ой";
+const INTRO_FIRST: &str = "итак короче впрочем ладно ура ого ой";
 const HELLO: &str = "привет здравствуйте здравствуй приветствую";
 /// "привет маме", "привет ещё раз" - это не обращение.
 const NOT_NAME: &str = "всем всех вам вас тебе тебя от из с со в и на по еще снова опять большой огромный пламенный \
@@ -71,7 +72,7 @@ fn commas(t: &[Tok]) -> Vec<usize> {
     // Вводные: ясно, что слово вводное, только когда набрано следующее.
     if (has(INTRO, p) || n == 2 && has(INTRO_FIRST, p))
         && t[n - 2].open
-        && !has("же и или а но да нет говоря", w)
+        && !has("же и или а но да нет говоря бы", w)
         && !has("а ну не очень как собой", pp)
         && !(starts("по-", p) && has("будет сделай сделаем вышло", pp))
     {
@@ -181,12 +182,13 @@ fn commas(t: &[Tok]) -> Vec<usize> {
 }
 
 /// Знак в конце предложения.
-pub fn end_mark(t: &[Tok], ru: bool) -> char {
+pub fn end_mark(t: &[Tok], ru: bool, my: &Learned) -> char {
     let w = plain(t);
-    let [_, ask, shout] = marks::end(&w, ru);
+    let [_, ask, shout] = my.end(&w, ru);
     match asks(t) {
         true if ask > 0.2 => '?',
-        _ if ask > 0.65 => '?',
+        // "кто-то звонил" - чаще рассказ
+        _ if ask > if w.first().is_some_and(|w| w.ends_with("-то")) { 0.8 } else { 0.55 } => '?',
         _ if shout > 0.6 || shouts(&w) => '!',
         _ => '.',
     }
@@ -213,32 +215,43 @@ fn plain(t: &[Tok]) -> Vec<&str> {
 }
 
 /// Вопрос, в котором нет сомнений: "?" можно поставить без спроса.
-pub fn sure_question(t: &[Tok], ru: bool) -> bool {
+pub fn sure_question(t: &[Tok], ru: bool, my: &Learned) -> bool {
     let last = t.last().map_or("", |x| x.text.as_str());
-    !has(PREP, last) && !has(CONJ, last) && marks::end(&plain(t), ru)[1] > 0.9
+    !has(PREP, last) && !has(CONJ, last) && my.end(&plain(t), ru)[1] > 0.9
+}
+
+/// Что стоит на месте слов, которых ещё нет.
+fn wait(done: bool) -> &'static str {
+    if done { LAST } else { PENDING }
 }
 
 /// Начинает ли последнее слово новую фразу.
-pub fn new_sentence(t: &[Tok], ru: bool, done: bool) -> bool {
+pub fn new_sentence(t: &[Tok], ru: bool, done: bool, my: &Learned) -> bool {
     let w = plain(t);
     let Some((r1, left)) = w.split_last() else { return true };
-    let p = marks::gap(left, &vec![false; left.len()], r1, if done { LAST } else { PENDING }, ru);
+    let p = my.gap(left, &vec![false; left.len()], [r1, wait(done), wait(done)], ru);
     p[3] > 0.6 && !has(PREP, r1)
 }
 
+/// Слова после промежутка `i`.
+pub fn right<'a>(w: &[&'a str], i: usize, done: bool) -> [&'a str; RIGHT] {
+    std::array::from_fn(|k| w.get(i + 1 + k).copied().unwrap_or(wait(done)))
+}
+
 /// Знаки после слов: (номер слова, знак). '-' - дефис вместо пробела.
-/// Смотрит на два последних промежутка: предыдущие уже проверены.
-pub fn punctuation(t: &[Tok], ru: bool, done: bool) -> Vec<(usize, char)> {
+/// Смотрит на три последних промежутка: остальные уже проверены.
+pub fn punctuation(t: &[Tok], ru: bool, done: bool, my: &Learned) -> Vec<(usize, char)> {
     let mut out: Vec<(usize, char)> = Vec::new();
     if ru {
         out.extend(hyphen(t, done).map(|i| (i, '-')));
-        out.extend(commas(t).into_iter().map(|i| (i, ',')));
+        let next = |i: usize| t[i + 1..].iter().find(|x| !x.text.is_empty()).map_or("", |x| &x.text);
+        out.extend(commas(t).into_iter().filter(|&i| !my.refused(&t[i].text, next(i), 1)).map(|i| (i, ',')));
     }
     // между словами могло стоять тире
     let word: Vec<usize> = (0..t.len()).filter(|&i| !t[i].text.is_empty()).collect();
     let w = plain(t);
     let n = w.len();
-    for i in n.saturating_sub(3)..n.saturating_sub(1) {
+    for i in n.saturating_sub(4)..n.saturating_sub(1) {
         let at = word[i];
         let known = i + 2 < n || done;
         if !t[at].open || word[i + 1] != at + 1 || out.iter().any(|x| x.0 == at) || out.contains(&(at.wrapping_sub(1), '-')) {
@@ -250,13 +263,13 @@ pub fn punctuation(t: &[Tok], ru: bool, done: bool) -> Vec<(usize, char)> {
             continue;
         }
         let commas: Vec<bool> = word[..=i].iter().map(|&j| !t[j].open).collect();
-        let p = marks::gap(&w[..=i], &commas, w[i + 1], w.get(i + 2).copied().unwrap_or(if done { LAST } else { PENDING }), ru);
+        let p = my.gap(&w[..=i], &commas, right(&w, i, done), ru);
         let need = p[1] + p[3];
         if fixed_phrase(&w[..=i], w[i + 1], w.get(i + 2).copied().unwrap_or("")) {
             continue;
         }
         let c = if p[3] > 0.93 && known && letters(w[i]) && letters(w[i + 1]) {
-            end_mark(&t[..=at], ru)
+            end_mark(&t[..=at], ru, my)
         } else if p[1] > p[3] && need > if known { 0.68 } else { 0.88 } {
             ','
         } else if p[2] > 0.85 && known {
@@ -272,7 +285,26 @@ pub fn punctuation(t: &[Tok], ru: bool, done: bool) -> Vec<(usize, char)> {
 /// Устойчивые обороты, внутри которых знака нет.
 fn fixed_phrase(left: &[&str], r1: &str, r2: &str) -> bool {
     let at = |i: usize| left.len().checked_sub(i + 1).map_or("", |i| left[i]);
+    let digit = |w: &str| w.starts_with(|c: char| c.is_numeric());
+    // "ну так что идём", "ну то есть ты не придёшь", "путь к счастью лежит"
+    if at(2) == "ну" && (at(1) == "так" && at(0) == "что" || at(1) == "то" && at(0) == "есть")
+        || left.len() > 2 && at(1) == "к" && has("счастью несчастью", at(0))
+        || r1 == "к" && has("счастью несчастью", r2)
+        || digit(r1) && !digit(at(0))
+        || has("подожди подождите", at(0)) && has("минут минуты минуту секунд секунды секунду", r2)
+        || left == ["see"]
+        // "is it open"
+        || has("is are do does did can will was were", at(1)) && has("i you we they he she it", at(0)) && left.len() < 6
+    {
+        return true;
+    }
     match r1 {
+        "etc" => true,
+        "где" | "куда" | "кто" | "как" | "когда" | "зачем" | "почему" | "сколько"
+            if at(0) == "знает" && has("черт бог хрен фиг хз", at(1)) =>
+        {
+            true
+        }
         // "знаю как минимум три" - ждём следующее слово
         "как" => r2.is_empty() || has("минимум максимум раз будто всегда обычно правило бы", r2),
         "чтобы" => {
@@ -281,7 +313,7 @@ fn fixed_phrase(left: &[&str], r1: &str, r2: &str) -> bool {
                 || has("просто только лишь", at(0))
         }
         "вообще" => true,
-        "чем" => at(1) == "не" || r2.is_empty() || has("уверен уверена", r2),
+        "чем" => at(1) == "не" || r2.is_empty() || digit(r2) || has("уверен уверена", r2),
         "но" => at(0) == "одно",
         // "да я и сам не знаю"
         "я" | "ты" | "он" | "она" | "мы" | "вы" | "они" => left == ["да"] && (r2.is_empty() || has("и же бы", r2)),
@@ -331,7 +363,14 @@ fn hyphen(t: &[Tok], done: bool) -> Option<usize> {
 fn asks(t: &[Tok]) -> bool {
     let skip = "а и ну но так да ок привет здравствуйте кстати слушай hi hey hello ok so and but";
     let Some(first) = t.iter().position(|x| !has(skip, &x.text)) else { return false };
-    let t = &t[first..];
+    let mut t = &t[first..];
+    // "подскажите, пожалуйста, как пройти"
+    if has("подскажите подскажи скажите скажи", &t[0].text) {
+        let polite = usize::from(t.get(1).is_some_and(|x| x.text == "пожалуйста"));
+        if t.get(1 + polite).is_some_and(|x| has(ASK, &x.text)) && t.len() > 2 + polite {
+            t = &t[1 + polite..];
+        }
+    }
     let w = t[0].text.as_str();
     let next = t.get(1).map_or("", |x| x.text.as_str());
     let comma = t[..t.len() - 1].iter().any(|x| !x.open);

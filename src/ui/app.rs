@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use keyboardfix::config::Config;
+use keyboardfix::learn::Learned;
 use keyboardfix::trainer::Progress;
 
 use super::draw::{Color, Gfx, Rect, rect, style};
@@ -25,11 +26,17 @@ pub enum Page {
     Home,
     Trainer,
     Programs,
+    Memory,
     Updates,
 }
 
-pub const PAGES: [(Page, &str); 4] =
-    [(Page::Home, "Главная"), (Page::Trainer, "Тренажёр"), (Page::Programs, "Программы"), (Page::Updates, "Обновления")];
+pub const PAGES: [(Page, &str); 5] = [
+    (Page::Home, "Главная"),
+    (Page::Trainer, "Тренажёр"),
+    (Page::Programs, "Программы"),
+    (Page::Memory, "Память"),
+    (Page::Updates, "Обновления"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
@@ -54,6 +61,10 @@ pub enum Action {
     Add(Field),
     Remove(Field, usize),
     Undo,
+    /// Забыть слово: `true` - из списка "не трогать".
+    Forget(bool, usize),
+    ForgetAll,
+    Recall,
     Lang(bool),
     Lesson(usize),
     Again,
@@ -75,6 +86,8 @@ pub enum Effect {
     Raw(bool),
     Web,
     Reload,
+    /// Выученное изменили здесь.
+    Learned,
     Restart,
     Minimize,
     Zoom,
@@ -142,6 +155,9 @@ pub struct App {
     pub ru: bool,
     pub stage: Stage,
     pub progress: Progress,
+    pub learned: Learned,
+    /// Что было до последнего "забыть".
+    pub forgotten: Option<Learned>,
     pub removed: Option<(Field, usize, String)>,
     pub complaint: Option<Field>,
     pub update: State,
@@ -156,6 +172,8 @@ impl App {
             g,
             theme: Theme::system(),
             cfg: load(&path),
+            learned: Learned::load(&path),
+            forgotten: None,
             path,
             autostart: keyboardfix::autostart::enabled(),
             page: Page::Home,
@@ -193,6 +211,7 @@ impl App {
 
     pub fn reload(&mut self) {
         self.cfg = load(&self.path);
+        self.learned = Learned::load(&self.path);
         self.autostart = keyboardfix::autostart::enabled();
     }
 
@@ -220,6 +239,7 @@ impl App {
         self.page = page;
         self.scroll = 0.0;
         self.removed = None;
+        self.forgotten = None;
         self.complaint = None;
         self.anims.retain(|(a, _), _| matches!(a, Action::Go(_)));
         if page == Page::Trainer {
@@ -290,6 +310,7 @@ impl App {
                 Page::Home => self.home(col),
                 Page::Trainer => self.trainer(col),
                 Page::Programs => self.programs(col),
+                Page::Memory => self.memory(col),
                 Page::Updates => self.updates(col),
             };
             self.content = bottom - col.y + 28.0;
@@ -443,22 +464,46 @@ impl App {
         w
     }
 
+    /// Карточка: светлее страницы, с тонкой кромкой.
+    pub fn card(&self, r: Rect) {
+        let t = &self.theme;
+        self.g.fill(rect(r.x, r.y + 1.5, r.w, r.h), 12.0, alpha(t.slab, 0.06));
+        self.g.fill(r, 12.0, t.card);
+        self.g.stroke(r, 12.0, alpha(t.line, 0.6), 1.0);
+    }
+
+    /// Карточка с переключателями под общим заголовком. Возвращает нижний край.
+    pub fn switches(&mut self, title: &str, rows: &[(&str, &str, bool, Action)], x: f32, y: f32, w: f32) -> f32 {
+        const ROW: f32 = 52.0;
+        self.heading(title, x + 12.0, y);
+        let r = rect(x, y + 32.0, w, ROW * rows.len() as f32);
+        self.card(r);
+        for (i, &(title, about, on, action)) in rows.iter().enumerate() {
+            let row = rect(x + 16.0, r.y + ROW * i as f32, w - 32.0, ROW);
+            if i > 0 {
+                self.g.fill(rect(row.x, row.y, row.w, 1.0), 0.0, alpha(self.theme.line, 0.45));
+            }
+            self.toggle(title, about, on, row, action);
+        }
+        r.bottom()
+    }
+
     /// Строка с переключателем.
     pub fn toggle(&mut self, title: &str, about: &str, on: bool, r: Rect, action: Action) {
         let t = self.theme;
         // рамка фокуса ложится ровно по подсветке
-        let back = rect(r.x - 12.0, r.y, r.w + 24.0, r.h);
+        let back = rect(r.x - 12.0, r.y + 4.0, r.w + 24.0, r.h - 8.0);
         let look = self.hit(action, back.grow(-4.0), 4.0, 0);
         self.g.fill(back, 8.0, alpha(t.ink, look.hover * 0.045));
         let v = self.anim((action, 2), f32::from(on), 20.0);
         let text = r.w - 56.0;
-        self.g.text(title, rect(r.x, r.y + 8.0, text, 21.0), style(14.5, t.ink));
-        self.g.text(about, rect(r.x, r.y + 29.0, text, 18.0), style(12.5, t.muted));
+        self.g.text(title, rect(r.x, r.y + 6.0, text, 21.0), style(14.5, t.ink));
+        self.g.text(about, rect(r.x, r.y + 27.0, text, 18.0), style(12.5, t.muted));
         let track = rect(r.right() - 42.0, r.y + (r.h - 22.0) / 2.0, 42.0, 22.0);
         self.g.fill(track, 11.0, alpha(t.ink, v));
         self.g.stroke(track, 10.0, alpha(t.muted, 1.0 - v), 1.5);
         let x = track.x + 11.0 + 20.0 * v;
-        self.g.dot((x, track.y + 11.0), 6.0 + 2.0 * v + look.press, mix(t.muted, t.page, v));
+        self.g.dot((x, track.y + 11.0), 6.0 + 2.0 * v + look.press, mix(t.muted, t.card, v));
     }
 
     pub fn heading(&self, text: &str, x: f32, y: f32) {
@@ -588,6 +633,9 @@ impl App {
             Action::Add(f) => self.fx.push(Effect::Add(f)),
             Action::Remove(f, i) => self.remove(f, i),
             Action::Undo => self.undo(),
+            Action::Forget(keep, i) => self.forget(keep, i),
+            Action::ForgetAll => self.forget_all(),
+            Action::Recall => self.recall(),
             Action::Lang(ru) => {
                 self.ru = ru;
                 self.scroll = 0.0;

@@ -72,6 +72,8 @@ fn main() {
 
     let cfg = std::env::temp_dir().join("kbfix-e2e.ini");
     std::fs::write(&cfg, "messengers=nothing.exe\n").unwrap();
+    let learned = keyboardfix::learn::Learned::path(&cfg);
+    let _ = std::fs::remove_file(&learned);
     let mut app = std::process::Command::new(std::env::args().nth(1).expect("путь к keyboardfix.exe"))
         .args(["--accept-injected", "--config"])
         .arg(&cfg)
@@ -134,6 +136,9 @@ fn main() {
             ("", "ghbdtn rfr ltkf\u{2}", 20, "Привет, как дела?"),
             ("", "rfr ltkf\u{2} e ", 20, "Как дела у "),
             ("", "rnj nj crfpfk xnj ns ghfd  ", 20, "Кто-то сказал, что ты прав. "),
+            // стёртая запятая: в следующий раз её не будет
+            ("", "z levf. xnj ns \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8} xnj ns ghfd ", 20, "Я думаю что ты прав "),
+            ("", "z levf. xnj ns ghfd \u{2}", 20, "Я думаю что ты прав "),
         ];
         for (init, keys, gap, want) in cases {
             // Esc сбрасывает буфер программы
@@ -191,6 +196,9 @@ fn main() {
             );
         }
     }
+    let saved = keyboardfix::learn::Learned::load(&cfg).marks;
+    println!("выучено правок: {saved}");
+    failed += u32::from(saved != 1);
     let [down, up] = SEEN.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
     println!("пробел и Enter: нажатий {down}, отпусканий {up}");
     failed += u32::from(down != up);

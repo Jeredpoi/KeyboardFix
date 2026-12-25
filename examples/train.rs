@@ -116,26 +116,27 @@ fn main() {
                 if y == 9 {
                     continue;
                 }
-                let mode = rng.below(10);
-                let single = i + 2 == w.len() && mode < 5;
-                let pending = !single && mode < 7;
-                let r2 = if single {
-                    LAST
-                } else if pending {
-                    PENDING
-                } else {
-                    next(i + 2)
-                };
+                // сколько слов справа уже видно: чаще всего программа решает сразу
+                let seen = [1, 1, 1, 2, 2, 2, 3, 3, 3, 3][rng.below(10) as usize];
+                // фраза могла на этом и закончиться
+                let done = rng.below(2) == 0;
+                let right: [&str; RIGHT] = std::array::from_fn(|k| match i + 1 + k {
+                    _ if k >= 1 && done && i + 1 < w.len() && i + 1 + k >= w.len() => LAST,
+                    _ if k >= seen => PENDING,
+                    j => next(j),
+                });
+                let pending = right[1] == PENDING;
                 // запятая в самом промежутке - это и есть ответ
                 let mut known = commas[..=i].to_vec();
                 known[i] = false;
                 if let Some([f, _]) = &mut files {
-                    let x = gap_input(&w[..=i], &known, next(i + 1), r2, ru);
+                    let x = gap_input(&w[..=i], &known, right, ru);
                     x.ids.iter().flatten().for_each(|v| f.write_all(&v.to_le_bytes()).unwrap());
                     f.write_all(&x.count).unwrap();
-                    f.write_all(&[x.flags, y, 0]).unwrap();
+                    f.write_all(&x.flags.to_le_bytes()).unwrap();
+                    f.write_all(&[y]).unwrap();
                 } else {
-                    let q = gap(&w[..=i], &known, next(i + 1), r2, ru);
+                    let q = softmax(gap(&w[..=i], &known, right, ru).score);
                     (1..GAP).for_each(|k| rg[!pending as usize][k].push((q[k], k == y as usize)));
                 }
             }
@@ -149,7 +150,7 @@ fn main() {
                 row.iter().flatten().for_each(|v| f.write_all(&v.to_le_bytes()).unwrap());
                 f.write_all(&[w.len().min(255) as u8, p.end]).unwrap();
             } else {
-                let q = end(&w, ru);
+                let q = softmax(end(&w, ru).score);
                 (0..END).for_each(|k| re[k].push((q[k], k == p.end as usize)));
             }
         }
