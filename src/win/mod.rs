@@ -27,6 +27,9 @@ const WM_QUERY_CONTEXT: u32 = WM_APP + 2;
 const OFFICE: [&str; 5] = ["winword.exe", "powerpnt.exe", "onenote.exe", "wordpad.exe", "obsidian.exe"];
 const WM_SYNC_MOUSE: u32 = WM_APP + 3;
 const TIMER_REHOOK: usize = 1;
+const TIMER_ASK: usize = 2;
+/// Столько не печатают, прежде чем поставить "?".
+const ASK_MS: u32 = 1200;
 /// Автоповтор приходит чаще. Если дольше - отпускание клавиши мы пропустили
 /// (Win+L, окно администратора), и это новое нажатие.
 const REPEAT_MS: u32 = 1100;
@@ -59,6 +62,8 @@ pub struct App {
     target: Target,
     /// Когда клавишу нажали в последний раз; 0 - отпущена.
     down: [u32; 256],
+    /// Напечатана буква: если дальше пауза, проверим, не вопрос ли это.
+    ask_later: bool,
     last_key: u32,
     kbd_hook: HHOOK,
     mouse_hook: HHOOK,
@@ -302,6 +307,23 @@ impl App {
         Action::Pass
     }
 
+    /// Перестали печатать: возможно, пора поставить "?".
+    fn paused(&mut self) -> Option<Edit> {
+        // окно могло смениться само, без клавиш и мыши
+        if !self.cfg.enabled
+            || self.target.excluded
+            || unsafe { GetForegroundWindow() } != self.target.hwnd as HWND
+            || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON].into_iter().any(pressed)
+        {
+            return None;
+        }
+        let edit = self.engine.idle(&self.cfg)?;
+        match self.replace(edit, None) {
+            Action::Replace(edit, _) => Some(edit),
+            Action::Pass => None,
+        }
+    }
+
     /// Последняя проверка перед вмешательством в текст.
     fn replace(&mut self, edit: Edit, tail: Option<Tail>) -> Action {
         let fg = self.target.hwnd as HWND;
@@ -379,6 +401,7 @@ impl App {
             live: false,
             capitals: false,
             commas: false,
+            ask: false,
             double_space: false,
             enter_end: false,
             exclude: Vec::new(),
@@ -424,6 +447,7 @@ impl App {
                 };
                 match c {
                     Some(c) => {
+                        self.ask_later = auto;
                         let edit = self.engine.char(c, lang == Some(true), held, k.time, cfg);
                         if auto && self.engine.wants_context() {
                             unsafe { PostMessageW(self.hwnd, WM_QUERY_CONTEXT, self.engine.generation as WPARAM, 0) };
@@ -452,6 +476,9 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         _ => app.key_up(k),
                     };
                     app.sync_mouse_hook();
+                    if std::mem::take(&mut app.ask_later) && app.engine.may_ask(&app.cfg) {
+                        SetTimer(app.hwnd, TIMER_ASK, ASK_MS, None);
+                    }
                     action
                 });
                 // SendInput снова вызовет этот хук, поэтому состояние уже отпущено
@@ -550,6 +577,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         },
         WM_SYNC_MOUSE => {
             with(App::sync_mouse_hook);
+        }
+        WM_TIMER if wp == TIMER_ASK => {
+            unsafe { KillTimer(hwnd, TIMER_ASK) };
+            if let Some(edit) = with(App::paused).flatten()
+                && send(&edit, None) != Some(true)
+            {
+                with(|app| app.engine.reset(Ctx::Unknown, false));
+            }
         }
         // Windows молча снимает хук, если система подвисала; после сна - тоже.
         WM_TIMER | WM_POWERBROADCAST => {
@@ -680,6 +715,7 @@ pub fn run() {
             engine: Engine::default(),
             target: Target::default(),
             down: [0; 256],
+            ask_later: false,
             last_key: 0,
             kbd_hook: null_mut(),
             mouse_hook: null_mut(),

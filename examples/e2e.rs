@@ -113,7 +113,7 @@ fn main() {
         let cases = [
             ("", "ghbdtn ", 20, "Привет "),
             ("", "ghbdtn vbh ", 0, "Привет, мир "),
-            ("", "hello world  ", 20, "Hello world. "),
+            ("", "hello world  ", 20, "Hello, world. "),
             ("Some text ", "ghbdtn ", 20, "Some text привет "),
             ("Done. ", "hello ", 20, "Done. Hello "),
             ("", "hello\nworld ", 20, "Hello\r\nWorld "),
@@ -123,13 +123,17 @@ fn main() {
             ("", "z gjitk ljvjq", 10, "Я пошел домой"),
             ("Some text ", "ghbdtn", 30, "Some text привет"),
             // после Enter щёлкнули в конец первой строки (\u{1}) - это уже не начало фразы
-            ("", "one two\n\u{1} three ", 20, "One two three \r\n"),
+            ("", "i was\n\u{1} there ", 20, "I was there \r\n"),
             ("", "ofc it's 5 pm  ", 20, "Ofc it's 5 pm. "),
             ("", "visit github.com now", 5, "Visit github.com now"),
             // Pause отменяет
             ("", "ghbdtn \u{13}", 20, "Ghbdtn "),
             // отмена не отучает от обычного слова
             ("", "ghbdtn rfr ltkf", 20, "Привет, как дела"),
+            // \u{2} - пауза: вопрос получает знак сам, а продолжение его снимает
+            ("", "ghbdtn rfr ltkf\u{2}", 20, "Привет, как дела?"),
+            ("", "rfr ltkf\u{2} e ", 20, "Как дела у "),
+            ("", "rnj nj crfpfk xnj ns ghfd  ", 20, "Кто-то сказал, что ты прав. "),
         ];
         for (init, keys, gap, want) in cases {
             // Esc сбрасывает буфер программы
@@ -141,6 +145,13 @@ fn main() {
             SendMessageW(hwnd, 0xB1, 1000, 1000);
             let mut slowest = 0;
             for c in keys.chars() {
+                if c == '\u{2}' {
+                    let end = std::time::Instant::now() + std::time::Duration::from_millis(1600);
+                    while std::time::Instant::now() < end {
+                        pump(10);
+                    }
+                    continue;
+                }
                 if c == '\u{1}' {
                     let mut p = POINT { x: 400, y: 8 };
                     windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);

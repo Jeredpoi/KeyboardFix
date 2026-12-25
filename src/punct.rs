@@ -1,5 +1,7 @@
 //! Правила пунктуации. Принцип: лучше пропустить запятую, чем поставить лишнюю.
 
+use crate::marks::{self, LAST, PENDING};
+
 /// Слово предложения.
 pub struct Tok {
     /// Без знаков по краям, в нижнем регистре, ё -> е.
@@ -27,7 +29,7 @@ const KNOW_EXACT: &str = "рад рада рады жаль жалко хоро�
 const KNOW_HOW: &str = "знаю знаеш знает знал поним понял помню помниш";
 const INTRO: &str = "кстати наверное наверно конечно например пожалуйста во-первых во-вторых в-третьих по-моему по-твоему безусловно разумеется видимо";
 /// Вводные только в начале: "короче, пошли", но "стало короче и проще".
-const INTRO_FIRST: &str = "итак короче впрочем";
+const INTRO_FIRST: &str = "итак короче впрочем ура ого ой";
 const HELLO: &str = "привет здравствуйте здравствуй приветствую";
 /// "привет маме", "привет ещё раз" - это не обращение.
 const NOT_NAME: &str = "всем всех вам вас тебе тебя от из с со в и на по еще снова опять большой огромный пламенный \
@@ -49,7 +51,7 @@ fn know(w: &str) -> bool {
 
 /// Номера слов, после которых нужна запятая. Смотрит только на конец
 /// предложения: предыдущие слова уже проверены.
-pub fn commas(t: &[Tok]) -> Vec<usize> {
+fn commas(t: &[Tok]) -> Vec<usize> {
     let mut out = Vec::new();
     let n = t.len();
     if n < 2 || t[n - 1].text.is_empty() {
@@ -80,6 +82,10 @@ pub fn commas(t: &[Tok]) -> Vec<usize> {
     // "путь к счастью лежит" - не вводное
     if n >= 3 && pp == "к" && (p == "сожалению" || has("счастью несчастью", p) && (n == 3 || has(CONJ, ppp))) && !has("и или", w)
     {
+        before(n - 1);
+        before(n - 3);
+    }
+    if pp == "если" && p == "честно" && w != "говоря" {
         before(n - 1);
         before(n - 3);
     }
@@ -175,9 +181,156 @@ pub fn commas(t: &[Tok]) -> Vec<usize> {
 }
 
 /// Знак в конце предложения.
-pub fn end_mark(t: &[Tok]) -> char {
+pub fn end_mark(t: &[Tok], ru: bool) -> char {
+    let w = plain(t);
+    let [_, ask, shout] = marks::end(&w, ru);
+    match asks(t) {
+        true if ask > 0.2 => '?',
+        _ if ask > 0.65 => '?',
+        _ if shout > 0.6 || shouts(&w) => '!',
+        _ => '.',
+    }
+}
+
+/// Поздравления и возгласы.
+fn shouts(w: &[&str]) -> bool {
+    let at = |i: usize| w.get(i).copied().unwrap_or("");
+    match at(0) {
+        "ура" | "поздравляю" | "поздравляем" | "ого" | "браво" => true,
+        "с" => has("днем новым праздником рождеством наступающим наступившим годовщиной юбилеем", at(1)) && w.len() < 6,
+        "какой" | "какая" | "какое" | "какие" => {
+            has("ужас кошмар бред красота прелесть жесть молодец кайф позор", at(1))
+        }
+        "congratulations" | "congrats" => true,
+        "happy" | "merry" => has("birthday new christmas anniversary holidays", at(1)) && w.len() < 6,
+        "удачи" | "спокойной" | "счастливого" => w.len() < 5,
+        _ => false,
+    }
+}
+
+fn plain(t: &[Tok]) -> Vec<&str> {
+    t.iter().map(|x| x.text.as_str()).filter(|x| !x.is_empty()).collect()
+}
+
+/// Вопрос, в котором нет сомнений: "?" можно поставить без спроса.
+pub fn sure_question(t: &[Tok], ru: bool) -> bool {
+    let last = t.last().map_or("", |x| x.text.as_str());
+    !has(PREP, last) && !has(CONJ, last) && marks::end(&plain(t), ru)[1] > 0.9
+}
+
+/// Начинает ли последнее слово новую фразу.
+pub fn new_sentence(t: &[Tok], ru: bool, done: bool) -> bool {
+    let w = plain(t);
+    let Some((r1, left)) = w.split_last() else { return true };
+    let p = marks::gap(left, &vec![false; left.len()], r1, if done { LAST } else { PENDING }, ru);
+    p[3] > 0.6 && !has(PREP, r1)
+}
+
+/// Знаки после слов: (номер слова, знак). '-' - дефис вместо пробела.
+/// Смотрит на два последних промежутка: предыдущие уже проверены.
+pub fn punctuation(t: &[Tok], ru: bool, done: bool) -> Vec<(usize, char)> {
+    let mut out: Vec<(usize, char)> = Vec::new();
+    if ru {
+        out.extend(hyphen(t, done).map(|i| (i, '-')));
+        out.extend(commas(t).into_iter().map(|i| (i, ',')));
+    }
+    // между словами могло стоять тире
+    let word: Vec<usize> = (0..t.len()).filter(|&i| !t[i].text.is_empty()).collect();
+    let w = plain(t);
+    let n = w.len();
+    for i in n.saturating_sub(3)..n.saturating_sub(1) {
+        let at = word[i];
+        let known = i + 2 < n || done;
+        if !t[at].open || word[i + 1] != at + 1 || out.iter().any(|x| x.0 == at) || out.contains(&(at.wrapping_sub(1), '-')) {
+            continue;
+        }
+        let letters = |w: &str| w.chars().all(|c| c.is_alphabetic() || "-'".contains(c));
+        // рядом с адресами и командами знаков не ставим
+        if [i, i + 1, i + 2].into_iter().filter_map(|k| w.get(k)).any(|x| !letters(x) && !x.chars().all(|c| c.is_numeric())) {
+            continue;
+        }
+        let commas: Vec<bool> = word[..=i].iter().map(|&j| !t[j].open).collect();
+        let p = marks::gap(&w[..=i], &commas, w[i + 1], w.get(i + 2).copied().unwrap_or(if done { LAST } else { PENDING }), ru);
+        let need = p[1] + p[3];
+        if fixed_phrase(&w[..=i], w[i + 1], w.get(i + 2).copied().unwrap_or("")) {
+            continue;
+        }
+        let c = if p[3] > 0.93 && known && letters(w[i]) && letters(w[i + 1]) {
+            end_mark(&t[..=at], ru)
+        } else if p[1] > p[3] && need > if known { 0.68 } else { 0.88 } {
+            ','
+        } else if p[2] > 0.85 && known {
+            '—'
+        } else {
+            continue;
+        };
+        out.push((at, c));
+    }
+    out
+}
+
+/// Устойчивые обороты, внутри которых знака нет.
+fn fixed_phrase(left: &[&str], r1: &str, r2: &str) -> bool {
+    let at = |i: usize| left.len().checked_sub(i + 1).map_or("", |i| left[i]);
+    match r1 {
+        // "знаю как минимум три" - ждём следующее слово
+        "как" => r2.is_empty() || has("минимум максимум раз будто всегда обычно правило бы", r2),
+        "чтобы" => {
+            has("того тому", at(0)) && has("вместо для ради помимо кроме", at(1))
+                || at(0) == "то" && at(1) == "не"
+                || has("просто только лишь", at(0))
+        }
+        "вообще" => true,
+        "чем" => at(1) == "не" || r2.is_empty() || has("уверен уверена", r2),
+        "но" => at(0) == "одно",
+        // "да я и сам не знаю"
+        "я" | "ты" | "он" | "она" | "мы" | "вы" | "они" => left == ["да"] && (r2.is_empty() || has("и же бы", r2)),
+        "что" => has("черт бог хрен фиг хз", at(1)) && at(0) == "знает",
+        "то" => r2 == "есть" && has("ну а", at(0)),
+        // "мама когда вернётся" - вопрос, а не придаточное
+        "когда" => left.len() == 1 && !know(at(0)) && !has(WHEN, at(0)),
+        _ => false,
+    }
+}
+
+/// "кто то", "из за", "по русски": слово, после которого вместо пробела нужен дефис.
+fn hyphen(t: &[Tok], done: bool) -> Option<usize> {
+    const WHO: &str = "кто кого кому кем ком что чего чему чем какой какая какое какие какого каких какому каким какую какими \
+        где куда откуда когда почему зачем как чей чья чье чьи сколько";
+    let n = t.len();
+    let at = |i: usize| n.checked_sub(i + 1).map_or("", |i| t[i].text.as_str());
+    let open = |i: usize| n > i && t[n - i - 1].open;
+    let (w, p) = (at(0), at(1));
+    let now = match w {
+        "нибудь" => has(WHO, p),
+        "за" | "под" => p == "из",
+        "первых" | "вторых" => p == "во",
+        "третьих" | "четвертых" => p == "в",
+        "таки" => has("все опять так", p),
+        _ => p == "по" && w.chars().count() > 5 && (w.ends_with("ски") || w.ends_with("цки")),
+    };
+    if now && open(1) {
+        return Some(n - 2);
+    }
+    // "что то, что ты просил" и "по моему мнению" пишутся раздельно - ждём следующее слово
+    if done && w == "то" && has(WHO, p) && !has("что как чем чего сколько", p) && open(1) {
+        return Some(n - 2);
+    }
+    let (m, k) = (p, at(2));
+    let later = match m {
+        "то" => has(WHO, k) && !has("что как где чем кто кого самое же есть место ли", w),
+        "моему" | "твоему" => {
+            k == "по" && has("я ты он она мы вы они это не уже там тут очень надо нужно лучше все просто так тебе", w)
+        }
+        _ => false,
+    };
+    (later && open(2)).then(|| n - 3)
+}
+
+/// Похоже ли на вопрос по первым словам.
+fn asks(t: &[Tok]) -> bool {
     let skip = "а и ну но так да ок привет здравствуйте кстати слушай hi hey hello ok so and but";
-    let Some(first) = t.iter().position(|x| !has(skip, &x.text)) else { return '.' };
+    let Some(first) = t.iter().position(|x| !has(skip, &x.text)) else { return false };
     let t = &t[first..];
     let w = t[0].text.as_str();
     let next = t.get(1).map_or("", |x| x.text.as_str());
@@ -220,7 +373,7 @@ pub fn end_mark(t: &[Tok]) -> char {
         }
         _ => false,
     };
-    if ask || li { '?' } else { '.' }
+    ask || li
 }
 
 #[cfg(test)]
@@ -303,16 +456,14 @@ mod tests {
     #[test]
     fn marks() {
         let m = |s: &str| {
-            end_mark(
-                &s.split(' ').map(|w| Tok { text: w.trim_end_matches(',').into(), open: !w.ends_with(',') }).collect::<Vec<_>>(),
-            )
+            asks(&s.split(' ').map(|w| Tok { text: w.trim_end_matches(',').into(), open: !w.ends_with(',') }).collect::<Vec<_>>())
         };
-        assert_eq!(m("как дела"), '?');
-        assert_eq!(m("привет, как дела"), '?');
-        assert_eq!(m("когда я пришел, он спал"), '.');
-        assert_eq!(m("я думаю"), '.');
-        assert_eq!(m("знаешь ли ты"), '?');
-        assert_eq!(m("where are you"), '?');
+        assert!(m("как дела"));
+        assert!(m("привет, как дела"));
+        assert!(!m("когда я пришел, он спал"));
+        assert!(!m("я думаю"));
+        assert!(m("знаешь ли ты"));
+        assert!(m("where are you"));
         for s in [
             "вряд ли он придет",
             "как я устал",
@@ -324,11 +475,11 @@ mod tests {
             "what a day",
             "do not touch this",
         ] {
-            assert_eq!(m(s), '.', "{s}");
+            assert!(!m(s), "{s}");
         }
         for s in ["какой фильм смотрел", "сколько стоит билет", "кто идет", "ты где", "can you help me", "а почему нет"]
         {
-            assert_eq!(m(s), '?', "{s}");
+            assert!(m(s), "{s}");
         }
     }
 }
