@@ -126,8 +126,10 @@ fn main() {
             ("", "one two\n\u{1} three ", 20, "One two three \r\n"),
             ("", "ofc it's 5 pm  ", 20, "Ofc it's 5 pm. "),
             ("", "visit github.com now", 5, "Visit github.com now"),
-            // отмена - последней: отменённое слово больше не исправляется
+            // Pause отменяет
             ("", "ghbdtn \u{13}", 20, "Ghbdtn "),
+            // отмена не отучает от обычного слова
+            ("", "ghbdtn rfr ltkf", 20, "Привет, как дела"),
         ];
         for (init, keys, gap, want) in cases {
             // Esc сбрасывает буфер программы
