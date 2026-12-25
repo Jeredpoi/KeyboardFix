@@ -79,7 +79,7 @@ impl Config {
     }
 
     pub fn render(&self) -> String {
-        let mut out = String::from("# KeyboardFix: 1 - вкл, 0 - выкл. После правки перезапустите программу.\r\n");
+        let mut out = String::from("# KeyboardFix: 1 - вкл, 0 - выкл. Удобнее менять в окне программы.\r\n");
         for (name, flag) in self.clone().flags() {
             out += &format!("{name}={}\r\n", u8::from(*flag));
         }

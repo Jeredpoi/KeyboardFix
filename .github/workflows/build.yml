@@ -40,7 +40,7 @@ jobs:
         run: |
           $exe = "$PWD/target/release/keyboardfix.exe"
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          foreach ($page in 0, 1) {
+          foreach ($page in 0, 1, 2) {
             $p = Start-Process $exe "--ui $page --config $env:TEMP\shot.ini" -PassThru
             Start-Sleep 4
             $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -104,4 +104,7 @@ jobs:
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
           Set-Content old.exe 'old version'
           ./update-check.exe old.exe
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $p = Start-Process ./old.exe "--updated --config $env:TEMP\u.ini" -PassThru
+          Start-Sleep 5
+          if ($p.HasExited) { throw 'новая версия не запустилась' }
